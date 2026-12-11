@@ -25,7 +25,7 @@
         "optionInput": "input[type='radio']",
         "optionLabel": ".label",
         "optionLabelPattern": "^([A-Z])[\\.\\.、\\s]",
-        "clickTarget": "input[type='radio']"
+        "clickTarget": ".ui-radio"
       },
       "multiple": {
         "typeValue": "4",
@@ -36,7 +36,7 @@
         "optionInput": "input[type='checkbox']",
         "optionLabel": ".label",
         "optionLabelPattern": "^([A-Z])[\\.\\.、\\s]",
-        "clickTarget": "input[type='checkbox']"
+        "clickTarget": ".ui-checkbox"
       },
       "fill": {
         "typeValue": "2",

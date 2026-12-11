@@ -2110,8 +2110,9 @@ ${payload}`;
 
     for (const option of question.options) {
       if (option.label.toUpperCase() === answerLetter) {
-        // 优先使用已解析的element
-        let element = option.element;
+        // 点击落点：模板指定了 clickTarget 就用它（问卷星的处理器在 .ui-radio 上，
+        // 直接点隐藏 input 会被 preventDefault 回滚）；否则点选项元素本身
+        let element = option.clickElement || option.element;
 
         // 如果element无效，尝试重新查询
         if (!element && option.selector) {
@@ -2150,7 +2151,8 @@ ${payload}`;
 
     for (const option of question.options) {
       if (answers.includes(option.label.toUpperCase())) {
-        let element = option.element;
+        // 点击落点和单选一样：模板指定了 clickTarget 就用它
+        let element = option.clickElement || option.element;
 
         if (!element && option.selector) {
           element = safeQuerySelector(option.selector);

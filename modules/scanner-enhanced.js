@@ -175,6 +175,16 @@
           if (!target) return;
         }
 
+        // 真正的点击落点：模板指定 clickTarget 时点它（问卷星把点击处理器绑在 .ui-radio 上，
+        // 直接点隐藏 input 会被处理器里的 preventDefault 回滚掉选中）；没指定就点选项元素本身。
+        // clickTarget 可能就落在选项元素自己身上（问卷星的 .ui-radio 既是选项容器也是处理器挂载点）
+        let clickTarget = null;
+        if (typeSelectors.clickTarget) {
+          clickTarget = optionEl.matches(typeSelectors.clickTarget)
+            ? optionEl
+            : optionEl.querySelector(typeSelectors.clickTarget);
+        }
+
         // 查找选项文字：模板单独指定了 optionText 就从它读，否则读 optionLabel
         let optionText = "";
         if (typeSelectors.optionText) {
@@ -201,12 +211,17 @@
         // 生成精确选择器
         const selector = this._generateSelector(target, template);
 
-        options.push({
+        const option = {
           label: optionLabel,
           text: optionText,
           selector: selector,
           element: target,
-        });
+        };
+        // clickTarget 和选中判定的 input 不是同一个元素时，单独记下点击落点
+        if (clickTarget && clickTarget !== target) {
+          option.clickElement = clickTarget;
+        }
+        options.push(option);
       });
 
       return options;
