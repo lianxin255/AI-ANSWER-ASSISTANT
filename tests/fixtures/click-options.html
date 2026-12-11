@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>回归测试：四种选项写法</title>
+</head>
+<body>
+  <h1>选项写法练习</h1>
+  <main>
+    <!-- C1：label 直接包住 checkbox，没有 for / id -->
+    <section class="question" id="c1">
+      <p class="stem">1. 下列哪些是水果？（多选）</p>
+      <label data-probe="c1-A"><input type="checkbox" name="c1" value="A" data-probe="c1-A-input">苹果</label>
+      <label data-probe="c1-B"><input type="checkbox" name="c1" value="B" data-probe="c1-B-input">白菜</label>
+      <label data-probe="c1-C"><input type="checkbox" name="c1" value="C" data-probe="c1-C-input">香蕉</label>
+      <label data-probe="c1-D"><input type="checkbox" name="c1" value="D" data-probe="c1-D-input">萝卜</label>
+    </section>
+
+    <!-- 同样是 label 包 checkbox，但模型给的选择器指向 label；C 事先已勾上，不应该再点 -->
+    <section class="question" id="c1w">
+      <p class="stem">2. 下列哪些是餐具？（多选）</p>
+      <label data-probe="c1w-A" data-name="c1w" data-value="A"><input type="checkbox" name="c1w" value="A" data-probe="c1w-A-input">筷子</label>
+      <label data-probe="c1w-B" data-name="c1w" data-value="B"><input type="checkbox" name="c1w" value="B" data-probe="c1w-B-input">枕头</label>
+      <label data-probe="c1w-C" data-name="c1w" data-value="C"><input type="checkbox" name="c1w" value="C" data-probe="c1w-C-input" checked>勺子</label>
+      <label data-probe="c1w-D" data-name="c1w" data-value="D"><input type="checkbox" name="c1w" value="D" data-probe="c1w-D-input">雨伞</label>
+    </section>
+
+    <!-- C2：没有 input，点一下切换选中 class -->
+    <section class="question" id="c2">
+      <p class="stem">3. 下列哪些是交通工具？（多选）</p>
+      <div class="option" data-probe="c2-A" data-name="c2" data-value="A">自行车</div>
+      <div class="option" data-probe="c2-B" data-name="c2" data-value="B">衣柜</div>
+      <div class="option" data-probe="c2-C" data-name="c2" data-value="C">轮船</div>
+      <div class="option" data-probe="c2-D" data-name="c2" data-value="D">台灯</div>
+    </section>
+
+    <!-- C3：裸 checkbox / radio，旁边是普通 span，不是 label -->
+    <section class="question" id="c3">
+      <p class="stem">4. 下列哪些是乐器？（多选）</p>
+      <div><input type="checkbox" name="c3" value="A" data-probe="c3-A"><span>钢琴</span></div>
+      <div><input type="checkbox" name="c3" value="B" data-probe="c3-B"><span>窗帘</span></div>
+      <div><input type="checkbox" name="c3" value="C" data-probe="c3-C"><span>笛子</span></div>
+      <div><input type="checkbox" name="c3" value="D" data-probe="c3-D"><span>水杯</span></div>
+    </section>
+    <section class="question" id="c3r">
+      <p class="stem">5. 哪个是球类运动？（单选）</p>
+      <div><input type="radio" name="c3r" value="A" data-probe="c3r-A"><span>书法</span></div>
+      <div><input type="radio" name="c3r" value="B" data-probe="c3r-B"><span>足球</span></div>
+      <div><input type="radio" name="c3r" value="C" data-probe="c3r-C"><span>绘画</span></div>
+      <div><input type="radio" name="c3r" value="D" data-probe="c3r-D"><span>朗诵</span></div>
+    </section>
+
+    <!-- C4：普通写法，input 有 id、label 用 for 关联 -->
+    <section class="question" id="c4r">
+      <p class="stem">6. 一周有几天？（单选）</p>
+      <div><input type="radio" id="c4r-a" name="c4r" value="A" data-probe="c4r-A-input"><label for="c4r-a" data-probe="c4r-A-label">五天</label></div>
+      <div><input type="radio" id="c4r-b" name="c4r" value="B" data-probe="c4r-B-input"><label for="c4r-b" data-probe="c4r-B-label">七天</label></div>
+      <div><input type="radio" id="c4r-c" name="c4r" value="C" data-probe="c4r-C-input"><label for="c4r-c" data-probe="c4r-C-label">九天</label></div>
+      <div><input type="radio" id="c4r-d" name="c4r" value="D" data-probe="c4r-D-input"><label for="c4r-d" data-probe="c4r-D-label">十二天</label></div>
+    </section>
+    <!-- C4 的多选题：C 事先就是勾上的，答案里也有 C，不应该再点它 -->
+    <section class="question" id="c4">
+      <p class="stem">7. 下列哪些是文具？（多选）</p>
+      <div><input type="checkbox" id="c4-a" name="c4" value="A" data-probe="c4-A-input"><label for="c4-a" data-probe="c4-A-label">铅笔</label></div>
+      <div><input type="checkbox" id="c4-b" name="c4" value="B" data-probe="c4-B-input"><label for="c4-b" data-probe="c4-B-label">枕头</label></div>
+      <div><input type="checkbox" id="c4-c" name="c4" value="C" data-probe="c4-C-input" checked><label for="c4-c" data-probe="c4-C-label">尺子</label></div>
+      <div><input type="checkbox" id="c4-d" name="c4" value="D" data-probe="c4-D-input"><label for="c4-d" data-probe="c4-D-label">雨伞</label></div>
+    </section>
+
+    <!-- C6：选择器指向包着原生 input 的外层 li（里面是 input + label[for]）。点 li 一下，里面的 input 不会被激活 -->
+    <section class="question" id="c6r">
+      <p class="stem">8. 哪个是季节？（单选）</p>
+      <ul class="options">
+        <li class="option" data-probe="c6r-A" data-name="c6r" data-value="A"><input type="radio" id="c6r-a" name="c6r" value="A" data-probe="c6r-A-input"><label for="c6r-a">春天</label></li>
+        <li class="option" data-probe="c6r-B" data-name="c6r" data-value="B"><input type="radio" id="c6r-b" name="c6r" value="B" data-probe="c6r-B-input"><label for="c6r-b">星期二</label></li>
+        <li class="option" data-probe="c6r-C" data-name="c6r" data-value="C"><input type="radio" id="c6r-c" name="c6r" value="C" data-probe="c6r-C-input"><label for="c6r-c">去年</label></li>
+        <li class="option" data-probe="c6r-D" data-name="c6r" data-value="D"><input type="radio" id="c6r-d" name="c6r" value="D" data-probe="c6r-D-input"><label for="c6r-d">中午</label></li>
+      </ul>
+    </section>
+    <section class="question" id="c6">
+      <p class="stem">9. 下列哪些是家电？（多选）</p>
+      <ul class="options">
+        <li class="option" data-probe="c6-A" data-name="c6" data-value="A"><input type="checkbox" id="c6-a" name="c6" value="A" data-probe="c6-A-input"><label for="c6-a">冰箱</label></li>
+        <li class="option" data-probe="c6-B" data-name="c6" data-value="B"><input type="checkbox" id="c6-b" name="c6" value="B" data-probe="c6-B-input"><label for="c6-b">沙发</label></li>
+        <li class="option" data-probe="c6-C" data-name="c6" data-value="C"><input type="checkbox" id="c6-c" name="c6" value="C" data-probe="c6-C-input"><label for="c6-c">洗衣机</label></li>
+        <li class="option" data-probe="c6-D" data-name="c6" data-value="D"><input type="checkbox" id="c6-d" name="c6" value="D" data-probe="c6-D-input"><label for="c6-d">书架</label></li>
+      </ul>
+    </section>
+
+    <!-- C7：框架组件式的写法。外层 widget 有自己的点击处理器，点它一下就自己切换里面的 checkbox，input 本身不该再被点 -->
+    <section class="question" id="c7">
+      <p class="stem">10. 下列哪些是文具？（多选）</p>
+      <div class="widget" data-probe="c7-A" data-name="c7" data-value="A"><input type="checkbox" name="c7" value="A" data-probe="c7-A-input"><span class="box"></span><span class="text">钢笔</span></div>
+      <div class="widget" data-probe="c7-B" data-name="c7" data-value="B"><input type="checkbox" name="c7" value="B" data-probe="c7-B-input"><span class="box"></span><span class="text">台灯</span></div>
+      <div class="widget" data-probe="c7-C" data-name="c7" data-value="C"><input type="checkbox" name="c7" value="C" data-probe="c7-C-input"><span class="box"></span><span class="text">椅子</span></div>
+      <div class="widget" data-probe="c7-D" data-name="c7" data-value="D"><input type="checkbox" name="c7" value="D" data-probe="c7-D-input"><span class="box"></span><span class="text">枕头</span></div>
+    </section>
+  </main>
+
+  <script>
+    // 记录每个选项元素自己收到了几次 click / change；答完由测试读走
+    const counts = { click: {}, change: {} };
+    for (const type of ["click", "change"]) {
+      document.addEventListener(type, (event) => {
+        const target = event.target.closest("[data-probe]");
+        if (!target) return;
+        const key = target.dataset.probe;
+        counts[type][key] = (counts[type][key] || 0) + 1;
+      }, true);
+    }
+
+    // C2 的选项：点一下切换选中 class
+    document.querySelectorAll("[data-name='c2']").forEach((option) => {
+      option.addEventListener("click", () => option.classList.toggle("selected"));
+    });
+
+    // C7 的组件：点击处理器挂在外层，自己切换里面的 checkbox（从 input 冒泡上来的 click 也算一次点击）
+    document.querySelectorAll("[data-name='c7']").forEach((widget) => {
+      widget.addEventListener("click", () => {
+        const input = widget.querySelector("input");
+        input.checked = !input.checked;
+        input.dispatchEvent(new Event("change", { bubbles: true }));
+        widget.classList.toggle("selected", input.checked);
+      });
+    });
+
+    // 每个选项一行：元素标识、click 次数、change 次数、答完的选中状态
+    window.__clickOptionsReport = () =>
+      Array.from(document.querySelectorAll("[data-probe]"), (el) => {
+        const key = el.dataset.probe;
+        const state = el.tagName === "INPUT"
+          ? (el.checked ? "checked" : "unchecked")
+          : (el.classList.contains("selected") ? "selected" : "unselected");
+        return `${key}: click=${counts.click[key] || 0} change=${counts.change[key] || 0} ${state}`;
+      });
+  </script>
+</body>
+</html>

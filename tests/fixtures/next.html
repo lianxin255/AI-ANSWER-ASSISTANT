@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>回归测试：点「下一题」翻页</title>
+  <style>
+    /* all=1：三道题都在 DOM 里，只显示带 .show 的那道 */
+    .q-item { display: none; }
+    .q-item.show { display: block; }
+  </style>
+</head>
+<body>
+  <!--
+    自动翻页用的测试页。选项的选择器每一页都一样（#q-stem、#q-a … #q-d），一份手写的分析结果哪一页都能用。
+    默认在页内切换 3 道单选题（答案 B、C、D）：「下一题」是 button#next，旁边有「上一题」和「交卷」，最后一题没有「下一题」。
+    地址栏参数摆出各种翻页姿势：
+      mode=full        整页跳转：「下一题」是链接，跳到 ?mode=full&p=N
+      auto=1           选中就自动跳到下一题（没有「下一题」按钮），最后一题停留
+      all=1            三道题都在 DOM 里，靠 .show 显示当前这道（各题的 id 带 p1- p2- p3- 前缀）
+      stuck=1          点「下一题」页面不变
+      repeat=1         第 2 题和第 1 题一字不差；repeat=earlier：第 3 题和第 1 题一字不差
+      two=1            有两个「下一题」
+      inner=1          「下一题」「交卷」的文字都包在里层的 span 里
+      icon=1           「下一题」只是个箭头图标
+      next=disabled    「下一题」一开始就是原生 disabled；next=class：只是加了置灰的 class
+      explain=1        选中后往题里插一段解析
+      block=1          选项 B 勾不上，直到页面里调用 window.__unblock()
+      start=N          一打开就停在第 N 题
+      delay=N          题目延迟 N 毫秒才渲染
+      search=1         页面顶上有个和题目无关的搜索框
+      forbid=small     指定那一页的「下一题」里多一段「提交」字样的小字：<button id="next">下一题<small>（提交后生效）</small></button>
+      forbid=count     指定那一页的「下一题」文字后面带计数、再带「提交」：<button id="next">下一题 (3/3)<small>提交</small></button>
+      forbid=split     指定那一页的「下一题」和「提交」拆在几段里，中间夹空白：<button id="next"><span>下一题</span> <span>提</span> <span>交</span></button>
+      forbidAt=N       forbid 变体摆在这一页（默认第 1 页）
+    点击次数记在 window.__clicks（内容脚本 element.click() 点的也算），整页跳转时靠 sessionStorage 累加。
+  -->
+  <main id="app"></main>
+
+  <script>
+    (function () {
+      var params = new URLSearchParams(location.search);
+      var mode = params.get("mode") || "spa";
+      var QUESTIONS = [
+        { stem: "1 + 1 等于几？" },
+        { stem: "1 + 2 等于几？" },
+        { stem: "2 + 2 等于几？" }
+      ];
+      var LETTERS = ["A", "B", "C", "D"];
+      var app = document.getElementById("app");
+
+      // search=1：页面顶上有个和题目无关的搜索框（题目渲染之前它就在）
+      if (params.get("search") === "1") {
+        app.insertAdjacentHTML(
+          "beforebegin",
+          '<header class="site-header"><input type="text" id="site-search" placeholder="搜索题目"></header>'
+        );
+      }
+
+      // 点击次数跟着标签页走（整页跳转也累加），内容脚本 element.click() 点的也算
+      var clicks = { next: 0, next2: 0, prev: 0, submit: 0 };
+      try {
+        Object.assign(clicks, JSON.parse(sessionStorage.getItem("__clicks") || "{}"));
+      } catch (error) {
+        /* 存储读不了就从头数 */
+      }
+      window.__clicks = clicks;
+      function saveClicks() {
+        try {
+          sessionStorage.setItem("__clicks", JSON.stringify(clicks));
+        } catch (error) {
+          /* 存不了就算了 */
+        }
+      }
+
+      var blocked = params.get("block") === "1";
+      window.__unblock = function () {
+        blocked = false;
+      };
+
+      var current = Number(params.get(mode === "full" ? "p" : "start")) - 1;
+      if (!(current >= 0 && current < QUESTIONS.length)) current = 0;
+
+      // 重复的题连题号也和被重复的那道一样，不然题干文字不一样，考察不到「题目没变」
+      function stemOf(index) {
+        var repeatsFirst =
+          (params.get("repeat") === "1" && index === 1) ||
+          (params.get("repeat") === "earlier" && index === 2);
+        return (repeatsFirst ? 1 : index + 1) + ". " + QUESTIONS[repeatsFirst ? 0 : index].stem;
+      }
+
+      function questionHtml(idPrefix, extraClass) {
+        var inputs = LETTERS.map(function (letter, i) {
+          var id = idPrefix + "q-" + letter.toLowerCase();
+          return (
+            '<input type="radio" id="' + id + '" name="' + idPrefix + 'q" value="' + letter + '">' +
+            '<label for="' + id + '">' + (i + 1) + "</label>"
+          );
+        }).join("");
+        return (
+          '<section class="question ' + (extraClass || "") + '">' +
+          '<p class="stem" id="' + idPrefix + 'q-stem"></p>' +
+          '<div class="answers">' + inputs + "</div>" +
+          "</section>"
+        );
+      }
+
+      // forbid=small / count / split：这一页的「下一题」里带「提交」字样，内容脚本任何情况下都不该点它
+      function forbiddenNextHtml() {
+        var variant = params.get("forbid");
+        if (variant === "small") {
+          return '<button id="next" type="button">下一题<small>（提交后生效）</small></button>';
+        }
+        if (variant === "count") {
+          return '<button id="next" type="button">下一题 (3/3)<small>提交</small></button>';
+        }
+        if (variant === "split") {
+          return '<button id="next" type="button"><span>下一题</span> <span>提</span> <span>交</span></button>';
+        }
+        return "";
+      }
+
+      function navHtml(index, withNext) {
+        var next = "";
+        if (withNext) {
+          if (mode === "full") {
+            next = '<a id="next" href="?mode=full&p=' + (index + 2) + '">下一题</a>';
+          } else if (params.get("icon")) {
+            next = '<button id="next" type="button"><span class="arrow">›</span></button>';
+          } else {
+            var forbidden = Number(params.get("forbidAt") || 1) === index + 1 ? forbiddenNextHtml() : "";
+            next = forbidden ||
+              '<button id="next" type="button"' +
+              (params.get("next") === "disabled" ? " disabled" : "") +
+              (params.get("next") === "class" ? ' class="dis"' : "") +
+              (params.get("inner") === "1" ? "><span>下一题</span></button>" : ">下一题</button>");
+          }
+        }
+        var previous = mode === "full"
+          ? '<a id="prev" href="?mode=full&p=' + Math.max(1, index) + '">上一题</a>'
+          : '<button id="prev" type="button">上一题</button>';
+        var second = params.get("two") === "1" ? '<button id="next2" type="button">下一题</button>' : "";
+        var submit = params.get("inner") === "1" ? '<button id="submit" type="button"><span>交卷</span></button>' : '<button id="submit" type="button">交卷</button>';
+        return '<div class="nav">' + previous + next + second + submit + '</div>';
+      }
+
+      function onChange(event) {
+        var section = event.target.closest("section.question");
+        if (params.get("explain") === "1" && !section.querySelector(".explain")) {
+          var note = document.createElement("div");
+          note.className = "explain";
+          note.textContent = "解析：略";
+          section.appendChild(note);
+        }
+        if (params.get("auto") === "1") {
+          if (current === QUESTIONS.length - 1) {
+            document.querySelector(".done").hidden = false;
+          } else {
+            goNext();
+          }
+        }
+      }
+
+      function bind() {
+        var section = app.querySelector("section.question.show") || app.querySelector("section.question");
+        section.querySelectorAll('input[type="radio"]').forEach(function (input) {
+          input.addEventListener("change", onChange);
+        });
+        ["next", "next2"].forEach(function (id) {
+          var button = document.getElementById(id);
+          if (button && mode !== "full") {
+            button.addEventListener("click", function () {
+              if (params.get("stuck") !== "1") goNext();
+            });
+          }
+        });
+      }
+
+      function goNext() {
+        if (current >= QUESTIONS.length - 1) return;
+        current += 1;
+        if (mode === "full") {
+          location.href = "?mode=full&p=" + (current + 1);
+        } else if (params.get("all") === "1") {
+          renderAll();
+        } else {
+          render();
+        }
+      }
+
+      // 默认的样子：一次只渲染当前这道题
+      function render() {
+        var last = current === QUESTIONS.length - 1;
+        if (params.get("auto") === "1") {
+          // 选中就自动跳题：没有「下一题」按钮，答到最后一题才出现「交卷」
+          app.innerHTML = questionHtml("", "") + '<div class="done" hidden><button id="submit" type="button">交卷</button></div>';
+        } else {
+          app.innerHTML = questionHtml("", "") + navHtml(current, !last);
+        }
+        document.getElementById("q-stem").textContent = stemOf(current);
+        bind();
+      }
+
+      // all=1：三道题都在 DOM 里，靠 .show 显示当前这道
+      function renderAll() {
+        var nav = app.querySelector(".nav");
+        if (nav) {
+          nav.outerHTML = navHtml(current, current < QUESTIONS.length - 1);
+        } else {
+          app.insertAdjacentHTML("beforeend", navHtml(current, current < QUESTIONS.length - 1));
+        }
+        app.querySelectorAll("section.question").forEach(function (section, i) {
+          section.classList.toggle("show", i === current);
+        });
+        bind();
+      }
+
+      function renderInitial() {
+        if (params.get("all") === "1") {
+          app.innerHTML = QUESTIONS.map(function (question, i) {
+            return questionHtml("p" + (i + 1) + "-", "q-item" + (i === current ? " show" : ""));
+          }).join("");
+          app.querySelectorAll("section.question").forEach(function (section, i) {
+            section.querySelector(".stem").textContent = stemOf(i);
+          });
+          app.insertAdjacentHTML("beforeend", navHtml(current, current < QUESTIONS.length - 1));
+          bind();
+        } else {
+          render();
+        }
+      }
+
+      // 记点击次数：内容脚本的 element.click() 派发的 click 也会冒泡到这里
+      document.addEventListener("click", function (event) {
+        var target = event.target && event.target.closest ? event.target.closest("button, a") : null;
+        if (!target) return;
+        if (target.id === "next") clicks.next += 1;
+        else if (target.id === "next2") clicks.next2 += 1;
+        else if (target.id === "prev") clicks.prev += 1;
+        else if (target.id === "submit") clicks.submit += 1;
+        saveClicks();
+      });
+
+      // block=1：选项 B 勾不上（点它、点它的 label 都不生效）
+      document.addEventListener("click", function (event) {
+        var target = event.target;
+        if (blocked && target && (target.id === "q-b" || target.htmlFor === "q-b")) {
+          event.preventDefault();
+        }
+      }, true);
+
+      var delay = Number(params.get("delay")) || 0;
+      if (delay > 0) {
+        setTimeout(renderInitial, delay);
+      } else {
+        renderInitial();
+      }
+    })();
+  </script>
+</body>
+</html>

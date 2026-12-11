@@ -1,0 +1,46 @@
+{
+  "siteId": "kaoshibao_exam",
+  "siteName": "考试宝",
+  "urlPatterns": ["https://s.kaoshibao.com/kaoshi/paper/exam/*"],
+  "urlRegex": "^https?://s\\.kaoshibao\\.com/kaoshi/paper/exam/",
+  "version": "1.0.0",
+  "createdAt": "2026-12-11",
+  "lastUpdated": "2026-12-11",
+  "description": "考试宝在线考试页（一页一道题，选项不带 input）",
+  "selectors": {
+    "questionContainer": "div.topic",
+    "questionTypes": {
+      "detectByText": {
+        "selector": ".topic-type",
+        "values": { "单选题": "single", "多选题": "multiple", "判断题": "single" }
+      },
+      "single": {
+        "container": "div.topic",
+        "title": ".qusetion-box",
+        "optionsContainer": ".options-w",
+        "optionItem": ".options-w .option",
+        "optionLabel": ".before-icon",
+        "optionText": "span:not(.before-icon)"
+      },
+      "multiple": {
+        "container": "div.topic",
+        "title": ".qusetion-box",
+        "optionsContainer": ".options-w",
+        "optionItem": ".options-w .option",
+        "optionLabel": ".before-icon",
+        "optionText": "span:not(.before-icon)"
+      }
+    }
+  },
+  "optionSelectedClass": "right",
+  "navigation": { "nextSelector": "div.next-preve button", "nextLabels": ["下一题"] },
+  "features": {
+    "hasQuestionIndex": false,
+    "inputsHidden": false,
+    "needClickWrapper": false,
+    "autoScrollSupport": false,
+    "hasTextInput": false,
+    "detectByText": true
+  },
+  "notes": "选项没有 input，点击目标就是 div.option 本身；选中的选项带 class right；下一题在最后一题带原生 disabled"
+}

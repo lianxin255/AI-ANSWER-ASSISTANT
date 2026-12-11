@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>回归测试：选项没有 input 的考试页</title>
+</head>
+<body>
+  <!-- 照真实考试页的结构写：一页里的每道题是一个 .topic，选项是 .option，里面没有 input -->
+  <div class="topic no-select">
+    <div class="top-hd exam_modal1">
+      <div class="topic-tit clearfix">
+        <span class="topic-type">单选题</span><span> 1/2、</span>
+        <div class="qusetion-box">一年有几个月？&nbsp;<span class="gay">（2分）</span></div>
+      </div>
+      <div class="select-left pull-left options-w">
+        <div class="option" id="t1-a"><span class="before-icon">A</span> <span>十个月</span></div>
+        <div class="option" id="t1-b"><span class="before-icon">B</span> <span>十二个月</span></div>
+        <div class="option" id="t1-c"><span class="before-icon">C</span> <span>二十四个月</span></div>
+        <div class="option" id="t1-d"><span class="before-icon">D</span> <span>六十个月</span></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="topic no-select">
+    <div class="top-hd exam_modal1">
+      <div class="topic-tit clearfix">
+        <span class="topic-type">多选题</span><span> 2/2、</span>
+        <div class="qusetion-box">下列哪些是颜色？&nbsp;<span class="gay">（4分）</span></div>
+      </div>
+      <div class="select-left pull-left options-w">
+        <div class="option" id="t2-a"><span class="before-icon">A</span> <span>红色</span></div>
+        <div class="option" id="t2-b"><span class="before-icon">B</span> <span>蓝色</span></div>
+        <div class="option" id="t2-c"><span class="before-icon">C</span> <span>桌子</span></div>
+        <div class="option" id="t2-d"><span class="before-icon">D</span> <span>椅子</span></div>
+      </div>
+    </div>
+  </div>
+</body>
+</html>

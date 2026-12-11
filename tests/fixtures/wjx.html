@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>问卷星风格测试页</title>
+</head>
+<body>
+  <h1>地理小测</h1>
+  <!-- 照着内置模板 templates/wjx.json 的选择器写：.field.ui-field-contain[topic]，type 3=单选 4=多选 2=填空 -->
+  <form id="exam">
+    <div class="field ui-field-contain" topic="1" type="3">
+      <div class="topichtml">1. 世界上面积最大的海洋是？</div>
+      <div class="ui-controlgroup">
+        <div class="ui-radio">
+          <input type="radio" id="wjx-1-a" name="wjx_1" value="1"><label class="label" for="wjx-1-a">A、大西洋</label>
+        </div>
+        <div class="ui-radio">
+          <input type="radio" id="wjx-1-b" name="wjx_1" value="2"><label class="label" for="wjx-1-b">B、太平洋</label>
+        </div>
+        <div class="ui-radio">
+          <input type="radio" id="wjx-1-c" name="wjx_1" value="3"><label class="label" for="wjx-1-c">C、印度洋</label>
+        </div>
+      </div>
+    </div>
+
+    <div class="field ui-field-contain" topic="2" type="4">
+      <div class="topichtml">2. 下列哪些是大洲？</div>
+      <div class="ui-controlgroup">
+        <div class="ui-checkbox">
+          <input type="checkbox" id="wjx-2-a" name="wjx_2" value="1"><label class="label" for="wjx-2-a">A、亚洲</label>
+        </div>
+        <div class="ui-checkbox">
+          <input type="checkbox" id="wjx-2-b" name="wjx_2" value="2"><label class="label" for="wjx-2-b">B、太平洋</label>
+        </div>
+        <div class="ui-checkbox">
+          <input type="checkbox" id="wjx-2-c" name="wjx_2" value="3"><label class="label" for="wjx-2-c">C、欧洲</label>
+        </div>
+        <div class="ui-checkbox">
+          <input type="checkbox" id="wjx-2-d" name="wjx_2" value="4"><label class="label" for="wjx-2-d">D、尼罗河</label>
+        </div>
+      </div>
+    </div>
+
+    <div class="field ui-field-contain" topic="3" type="2">
+      <div class="topichtml">3. 世界上最大的沙漠是哪个？</div>
+      <input type="text" id="wjx-3" name="wjx_3" placeholder="请输入">
+    </div>
+  </form>
+</body>
+</html>

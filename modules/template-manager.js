@@ -31,32 +31,21 @@
      */
     async loadBuiltInTemplates() {
       try {
-        // 加载问卷星模板
-        const wjxTemplate = await this._fetchTemplate("/templates/wjx.json");
-        if (wjxTemplate) {
-          this.builtInTemplates.push(wjxTemplate);
-          window.siteMatcher.registerTemplate(wjxTemplate);
-          console.log("[TemplateManager] 内置模板加载成功: 问卷星");
-        }
+        // 按这个顺序加载和登记；某个文件取不到就跳过它，接着加载下一个
+        const builtInPaths = [
+          "/templates/wjx.json",
+          "/templates/tencent.json",
+          "/templates/wenjuan.json",
+          "/templates/kaoshibao.json",
+        ];
 
-        // 加载腾讯问卷模板
-        const tencentTemplate = await this._fetchTemplate(
-          "/templates/tencent.json"
-        );
-        if (tencentTemplate) {
-          this.builtInTemplates.push(tencentTemplate);
-          window.siteMatcher.registerTemplate(tencentTemplate);
-          console.log("[TemplateManager] 内置模板加载成功: 腾讯问卷");
-        }
-
-        // 加载问卷网模板
-        const wenjuanTemplate = await this._fetchTemplate(
-          "/templates/wenjuan.json"
-        );
-        if (wenjuanTemplate) {
-          this.builtInTemplates.push(wenjuanTemplate);
-          window.siteMatcher.registerTemplate(wenjuanTemplate);
-          console.log("[TemplateManager] 内置模板加载成功: 问卷网");
+        for (const path of builtInPaths) {
+          const template = await this._fetchTemplate(path);
+          if (template) {
+            this.builtInTemplates.push(template);
+            window.siteMatcher.registerTemplate(template);
+            console.log(`[TemplateManager] 内置模板加载成功: ${template.siteName}`);
+          }
         }
       } catch (error) {
         console.error("[TemplateManager] 加载内置模板失败:", error);

@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>回归测试：一页一题</title>
+</head>
+<body>
+  <main>
+    <section class="question">
+      <p class="stem" id="q-stem"></p>
+      <div class="answers">
+        <input type="radio" id="q-a" name="q" value="A"><label for="q-a">1</label>
+        <input type="radio" id="q-b" name="q" value="B"><label for="q-b">2</label>
+        <input type="radio" id="q-c" name="q" value="C"><label for="q-c">3</label>
+        <input type="radio" id="q-d" name="q" value="D"><label for="q-d">4</label>
+      </div>
+    </section>
+  </main>
+  <script>
+    // 按查询参数 ?p=N 换题干；各页的选项和选择器完全一样，一份手写的分析结果就能扫每一页。
+    // 第 1 页答案是 2（B），第 2 页是 3（C），第 3 页是 4（D）。
+    var page = new URLSearchParams(location.search).get("p") || "1";
+    var STEMS = { "1": "1 + 1 等于几？", "2": "1 + 2 等于几？", "3": "2 + 2 等于几？" };
+    document.getElementById("q-stem").textContent = page + ". " + STEMS[page];
+  </script>
+</body>
+</html>

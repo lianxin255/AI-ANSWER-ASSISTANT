@@ -8,6 +8,7 @@ const answeredCount = document.getElementById("answeredCount");
 const scanBtn = document.getElementById("scanBtn");
 const startBtn = document.getElementById("startBtn");
 const startBtnText = document.getElementById("startBtnText");
+const answerOneBtn = document.getElementById("answerOneBtn");
 
 // Settings Modal Elements
 const settingsModal = document.getElementById("settingsModal");
@@ -42,24 +43,25 @@ const clearLogBtn = document.getElementById("clearLog");
 let isRunning = false;
 let hasScanned = false;
 
-// Built-in default model
-const BUILTIN_MODEL = {
-  id: "builtin-default",
-  name: "默认",
-  baseUrl: "https://d.yikfun.de5.net/",
-  apiKey: "default",
-  model: "Doubao-1.5-pro",
-  builtin: true,
-};
+// 这个面板当前对应的标签页：每次问浏览器「现在活动的是哪个标签页」时记下来。
+// 内容脚本推来的消息带着它所在的标签页；不是这个标签页的（比如别的标签页在后台用快捷键答题）和这个面板无关
+let panelTabId = null;
+
+// 当前活动的标签页（没有就返回 null），顺便记住它
+async function queryActiveTab() {
+  const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+  if (tabs[0]) panelTabId = tabs[0].id;
+  return tabs[0] || null;
+}
 
 // Initialize
 document.addEventListener("DOMContentLoaded", async () => {
   await initModels();
 
   // Check active session
-  const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (tabs[0]) {
-    chrome.tabs.sendMessage(tabs[0].id, { action: "getStatus" }, (response) => {
+  const tab = await queryActiveTab();
+  if (tab) {
+    chrome.tabs.sendMessage(tab.id, { action: "getStatus" }, (response) => {
       if (chrome.runtime.lastError) return;
 
       if (response) {
@@ -72,6 +74,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         } else if (response.questionCount > 0) {
           hasScanned = true;
           startBtn.disabled = false;
+          syncAnswerOneButton();
           addLog("info", "检测到已扫描题目，可以开始");
         }
       }
@@ -83,13 +86,18 @@ document.addEventListener("DOMContentLoaded", async () => {
 function openModal() {
   settingsModal.classList.add("open");
   renderModelList();
+  // 每次打开都从头开始：不留上次的行内提示
+  clearHotkeyHints();
+  renderHotkeys();
 }
 
 function closeModal() {
   settingsModal.classList.remove("open");
+  stopHotkeyRecording();
 }
 
 function openEditModal(modelId = null) {
+  stopHotkeyRecording();
   editingModelId = modelId;
   editModelModal.classList.add("open");
 
@@ -127,7 +135,7 @@ exportModelBtn.addEventListener("click", async () => {
     version: 1,
     exportedAt: new Date().toISOString(),
     aiModels: data.aiModels || [],
-    activeModelId: data.activeModelId || BUILTIN_MODEL.id,
+    activeModelId: data.activeModelId || AppSettings.BUILTIN_MODEL.id,
     answerStrategy: data.answerStrategy || "local_first",
   };
 
@@ -156,9 +164,9 @@ importModelFile.addEventListener("change", async (e) => {
     const text = await file.text();
     const json = JSON.parse(text);
     const models = Array.isArray(json.aiModels) ? json.aiModels : [];
-    let activeModelId = json.activeModelId || BUILTIN_MODEL.id;
+    let activeModelId = json.activeModelId || AppSettings.BUILTIN_MODEL.id;
     if (!models.find((m) => m.id === activeModelId)) {
-      activeModelId = models[0]?.id || BUILTIN_MODEL.id;
+      activeModelId = models[0]?.id || AppSettings.BUILTIN_MODEL.id;
     }
 
     const updates = { aiModels: models, activeModelId };
@@ -188,13 +196,13 @@ openBankBtn.addEventListener("click", () => {
 
 // 检查当前站点是否有关联题库
 async function checkSiteBinding() {
-  const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (!tabs[0] || !tabs[0].url) return;
+  const tab = await queryActiveTab();
+  if (!tab || !tab.url) return;
 
   try {
     const response = await chrome.runtime.sendMessage({
       action: 'getBindingForUrl',
-      url: tabs[0].url
+      url: tab.url
     });
 
     if (response && response.success && response.binding) {
@@ -263,6 +271,250 @@ answerStrategySelect.addEventListener("change", async () => {
 
 initAnswerStrategy();
 
+// --- Page Marks ---
+const pageMarksToggle = document.getElementById("pageMarksToggle");
+
+// 勾选框永远跟着存储走：自己写完、写失败退回、别的面板实例改了，都以存储里的为准
+async function refreshPageMarksToggle() {
+  pageMarksToggle.checked = await AppSettings.getPageMarksEnabled();
+}
+
+async function initPageMarks() {
+  try {
+    await refreshPageMarksToggle();
+  } catch (_e) {
+    pageMarksToggle.checked = true;
+  }
+}
+
+pageMarksToggle.addEventListener("change", async () => {
+  const next = pageMarksToggle.checked;
+  try {
+    await chrome.storage.sync.set({ pageMarks: next });
+  } catch (error) {
+    // 没写进去：勾选框退回存储里的值，别让界面和实际用的对不上
+    addLog("error", `页面标记没有保存成功：${(error && error.message) || error}`);
+    pageMarksToggle.checked = !next;
+    refreshPageMarksToggle().catch(() => {});
+  }
+});
+
+// 存储在别处被改了（另一个面板实例、同步过来的）：勾选框立刻跟着变。没存过按开处理，和 getPageMarksEnabled 一致
+AppSettings.onChange((changes) => {
+  if (changes.pageMarks) {
+    pageMarksToggle.checked = changes.pageMarks.newValue !== false;
+  }
+});
+
+initPageMarks();
+
+// --- Hotkeys ---
+// 三个快捷键存在 chrome.storage.sync 的 hotkeys 里（{ scan, toggle, single }，空串 = 关闭）。
+// 存储串怎么拼、怎么显示在 AppSettings 里；这里只管设置弹窗里的三行录制，和面板上操作按钮下面那一行小字。
+const hotkeyList = document.getElementById("hotkeyList");
+const hotkeyText = document.getElementById("hotkeyText");
+
+// action 是存储里的键名，name 是设置里的叫法，short 是面板上那一行里的叫法。
+// 增减一个快捷键只要在这里加一项：设置的行、小字、查重都跟着它走
+const HOTKEY_ACTIONS = [
+  { action: "scan", name: "扫描题目", short: "扫描" },
+  { action: "toggle", name: "开始 / 暂停", short: "开始 / 暂停" },
+  { action: "single", name: "答一题", short: "答一题" },
+];
+
+// 每一行只建一次，之后只改文字：录制时按钮不会因为重建而丢焦点，
+// 焦点在按钮上按空格 / 回车才仍然是普通点击
+const hotkeyRows = {};
+for (const { action, name } of HOTKEY_ACTIONS) {
+  hotkeyList.insertAdjacentHTML(
+    "beforeend",
+    `<div class="hotkey-item" data-hotkey="${action}">
+      <div class="hotkey-row">
+        <span class="hotkey-name">${name}</span>
+        <button type="button" class="btn btn-outline hotkey-record"></button>
+        <button type="button" class="btn-text hotkey-clear">清除</button>
+      </div>
+      <div class="hotkey-hint"></div>
+    </div>`,
+  );
+  hotkeyRows[action] = {
+    recordBtn: hotkeyList.querySelector(`[data-hotkey="${action}"] .hotkey-record`),
+    hint: hotkeyList.querySelector(`[data-hotkey="${action}"] .hotkey-hint`),
+  };
+}
+
+let hotkeys = null; // AppSettings.getHotkeys() 的结果；读回来之前不动界面
+let recordingAction = null; // 正在录哪一行；null = 没在录
+const hotkeyHints = {}; // 拒绝某次按键时写在那一行里的提示，键和 HOTKEY_ACTIONS 一致
+for (const { action } of HOTKEY_ACTIONS) hotkeyHints[action] = "";
+
+function clearHotkeyHints() {
+  for (const { action } of HOTKEY_ACTIONS) hotkeyHints[action] = "";
+}
+
+function hotkeyLabel(combo) {
+  return combo ? AppSettings.comboToDisplay(combo) : "未设置";
+}
+
+function renderHotkeys() {
+  if (!hotkeys) return;
+  for (const { action } of HOTKEY_ACTIONS) {
+    const { recordBtn, hint } = hotkeyRows[action];
+    const recording = recordingAction === action;
+    recordBtn.textContent = recording ? "请按下组合键…" : hotkeyLabel(hotkeys[action]);
+    recordBtn.classList.toggle("recording", recording);
+    hint.textContent = hotkeyHints[action];
+  }
+  const summary = HOTKEY_ACTIONS.map(({ action, short }) => `${hotkeyLabel(hotkeys[action])} ${short}`);
+  hotkeyText.textContent = `快捷键：${summary.join(" · ")}`;
+}
+
+// 界面永远从存储读回来再画：自己写完、或者别的面板实例改了，都走这里
+async function refreshHotkeys() {
+  hotkeys = await AppSettings.getHotkeys();
+  renderHotkeys();
+}
+
+AppSettings.onChange((changes) => {
+  if (changes.hotkeys) refreshHotkeys();
+});
+refreshHotkeys();
+
+const hasHotkeyHint = () => HOTKEY_ACTIONS.some(({ action }) => hotkeyHints[action] !== "");
+
+function stopHotkeyRecording() {
+  if (recordingAction === null && !hasHotkeyHint()) return;
+  recordingAction = null;
+  clearHotkeyHints();
+  renderHotkeys();
+}
+
+// 把某一行的快捷键写成 combo（空串 = 关闭）。按钮上的字等存储写完、读回来才换
+async function writeHotkey(action, combo) {
+  recordingAction = null;
+  clearHotkeyHints();
+  try {
+    await chrome.storage.sync.set({ hotkeys: { ...hotkeys, [action]: combo } });
+  } catch (error) {
+    // 没写进去：记一笔。按钮上的字照旧等从存储读回来再画，和实际生效的保持一致
+    addLog("error", `快捷键没有保存成功：${(error && error.message) || error}`);
+  }
+  await refreshHotkeys();
+}
+
+hotkeyList.addEventListener("click", (event) => {
+  if (!hotkeys) return; // 还没从存储读回来
+  const button = event.target.closest("button");
+  if (!button) return;
+  const action = button.closest("[data-hotkey]").dataset.hotkey;
+
+  if (button.classList.contains("hotkey-record")) {
+    // 再点一次正在录的那一行 = 取消；点另一行 = 换成录它。同一时间只有一行在录
+    recordingAction = recordingAction === action ? null : action;
+    clearHotkeyHints();
+    renderHotkeys();
+  } else {
+    writeHotkey(action, "");
+  }
+});
+
+// 焦点在按钮上时按空格 / 回车 = 点它一下，不是录制输入
+function isButtonActivation(event) {
+  const unmodified = !event.ctrlKey && !event.altKey && !event.shiftKey && !event.metaKey;
+  return unmodified && ["Space", "Enter", "NumpadEnter"].includes(event.code) && Boolean(event.target?.closest?.("button"));
+}
+
+// 录制中：等用户按下一个组合键。挂在捕获阶段，比面板里别的按键处理先拿到
+document.addEventListener(
+  "keydown",
+  async (event) => {
+    const action = recordingAction;
+    if (action === null) return;
+
+    if (event.code === "Escape") {
+      event.preventDefault();
+      stopHotkeyRecording();
+      return;
+    }
+    if (isButtonActivation(event)) return;
+    if (AppSettings.isIgnoredTarget(event.target)) {
+      // 跑到输入框里打字去了：这次录制不要了，也别把打字的内容（比如 ⌘V 粘贴）录进去
+      stopHotkeyRecording();
+      return;
+    }
+    if (AppSettings.isIgnoredEvent(event)) return;
+    // 按住 Ctrl 等修饰键时先到的是修饰键自己的 keydown，等主键
+    if (AppSettings.isModifierCode(event.code)) return;
+
+    const reject = (message) => {
+      hotkeyHints[action] = message;
+      renderHotkeys();
+    };
+    const combo = AppSettings.eventToCombo(event);
+    if (!combo) {
+      reject("请按住 Ctrl、Alt 或 ⌘ / Win 再按其它的键");
+      return;
+    }
+    // 带了 Ctrl / Alt / ⌘ 的键：不让它再去做浏览器自己的事（比如 Alt+← 后退）
+    event.preventDefault();
+    // 和别的任何一行重复都不收：三行里只要有一行已经是这个组合就拦下
+    const other = HOTKEY_ACTIONS.find((item) => item.action !== action && combo === hotkeys[item.action]);
+    if (other) {
+      reject(`和「${other.name}」重复了，请换一个组合键`);
+      return;
+    }
+    // 浏览器自己要用的键、不带 Alt 的组合不收：只拦录制这一步，已经存好的照常用
+    const rejection = AppSettings.recorderRejection(combo);
+    if (rejection) {
+      reject(rejection);
+      return;
+    }
+    // 录完这个键就不归快捷键监听管了：writeHotkey 会同步结束录制，同一次按键不能顺势触发扫描 / 答题
+    event.stopImmediatePropagation();
+    await writeHotkey(action, combo);
+  },
+  true,
+);
+
+// 面板页里的快捷键：和在网页里按是同一个意思（扫描键 = 点「扫描」，开始 / 暂停键 = 点那个按钮）。
+// 挂在录制监听后面：录制中的按键归录制，不触发
+function onPanelHotkey(event) {
+  if (recordingAction !== null) return;
+  if (editModelModal.classList.contains("open")) return;
+  if (!hotkeys) return;
+  if (AppSettings.isIgnoredEvent(event) || AppSettings.isIgnoredTarget(event.target)) return;
+
+  // 几个键设成一样时：扫描优先，其次是开始 / 暂停，最后是答一题
+  if (AppSettings.matchesHotkey(event, hotkeys.scan)) {
+    event.preventDefault();
+    event.stopPropagation();
+    if (!scanBtn.disabled) scanBtn.click();
+    return;
+  }
+  const toggleMatch = AppSettings.matchesHotkey(event, hotkeys.toggle);
+  if (!toggleMatch && !AppSettings.matchesHotkey(event, hotkeys.single)) return;
+
+  event.preventDefault();
+  event.stopPropagation();
+  // 开始 / 暂停键 = 点那个按钮（运行中就是暂停）
+  if (toggleMatch && isRunning) {
+    startBtn.click();
+    return;
+  }
+  const button = toggleMatch ? startBtn : answerOneBtn;
+  if (!button.disabled) {
+    button.click();
+    return;
+  }
+  // 还没扫到题：这个按钮点不了。扫描现在只识别不答题，扫到了要替用户把按钮也按下去，
+  // 一键全自动的用法才和以前一样
+  if (scanBtn.disabled) return;
+  scanActiveTab().then((count) => {
+    if (count > 0) button.click();
+  });
+}
+document.addEventListener("keydown", onPanelHotkey, true);
+
 // --- Model Management Logic ---
 toggleEditApiKeyBtn.addEventListener("click", () => {
   const type = editApiKeyInput.type === "password" ? "text" : "password";
@@ -281,14 +533,8 @@ async function initModels() {
 
   // Migrate old config to new structure
   if (!data.aiModels && data.apiKey) {
-    const customModel = {
-      id: "custom-" + Date.now(),
-      name: "自定义模型",
-      baseUrl: data.baseUrl || "https://api.openai.com/v1",
-      apiKey: data.apiKey,
-      model: data.model || "gpt-4o-mini",
-      builtin: false,
-    };
+    // 旧字段怎么拼成模型，和内容脚本在面板没开时的回落是同一个函数
+    const customModel = AppSettings.modelFromLegacy(data);
     await chrome.storage.sync.set({
       aiModels: [customModel],
       activeModelId: customModel.id,
@@ -297,27 +543,15 @@ async function initModels() {
     // First time, set builtin as active
     await chrome.storage.sync.set({
       aiModels: [],
-      activeModelId: BUILTIN_MODEL.id,
+      activeModelId: AppSettings.BUILTIN_MODEL.id,
     });
   }
 }
 
-async function getAllModels() {
-  const data = await chrome.storage.sync.get(["aiModels"]);
-  return [BUILTIN_MODEL, ...(data.aiModels || [])];
-}
-
-async function getActiveModel() {
-  const data = await chrome.storage.sync.get(["activeModelId"]);
-  const models = await getAllModels();
-  const activeId = data.activeModelId || BUILTIN_MODEL.id;
-  return models.find((m) => m.id === activeId) || BUILTIN_MODEL;
-}
-
 async function renderModelList() {
-  const models = await getAllModels();
+  const models = await AppSettings.getAllModels();
   const data = await chrome.storage.sync.get(["activeModelId"]);
-  const activeId = data.activeModelId || BUILTIN_MODEL.id;
+  const activeId = data.activeModelId || AppSettings.BUILTIN_MODEL.id;
 
   modelList.innerHTML = models
     .map(
@@ -404,7 +638,7 @@ async function renderModelList() {
 
       const updates = { aiModels: models };
       if (data.activeModelId === modelId) {
-        updates.activeModelId = BUILTIN_MODEL.id;
+        updates.activeModelId = AppSettings.BUILTIN_MODEL.id;
       }
 
       await chrome.storage.sync.set(updates);
@@ -414,7 +648,7 @@ async function renderModelList() {
 }
 
 async function loadModelForEdit(modelId) {
-  const models = await getAllModels();
+  const models = await AppSettings.getAllModels();
   const model = models.find((m) => m.id === modelId);
   if (model) {
     editNameInput.value = model.name;
@@ -548,6 +782,7 @@ async function injectContentScript(tabId) {
         "modules/xlsx-parser.js",
         "modules/question-bank-manager.js",
         "modules/question-bank-matcher.js",
+        "modules/app-settings.js",
         "content.js",
       ],
     });
@@ -562,9 +797,10 @@ async function injectContentScript(tabId) {
   }
 }
 
-// 1. Scan
-scanBtn.addEventListener("click", async () => {
-  const activeModel = await getActiveModel();
+// 1. Scan：只识别，不答题。扫到几题就更新面板，「开始自动答题」跟着可点。
+// 返回扫到的题数（没扫到、出错都是 0），面板上的快捷键要接着开始答题时用得上
+async function scanActiveTab() {
+  const activeModel = await AppSettings.getActiveModel();
   const config = {
     baseUrl: activeModel.baseUrl,
     apiKey: activeModel.apiKey,
@@ -574,67 +810,79 @@ scanBtn.addEventListener("click", async () => {
   addLog("info", "正在扫描题目...");
   updateStatus("running", "扫描中...");
   scanBtn.disabled = true;
-
-  const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (!tabs[0]) {
-    addLog("error", "无法获取当前标签页");
-    updateStatus("error", "连接失败");
-    scanBtn.disabled = false;
-    return;
-  }
-
-  const tab = tabs[0];
-
-  // 检查是否是系统页面
-  if (
-    !tab.url ||
-    tab.url.startsWith("chrome://") ||
-    tab.url.startsWith("chrome-extension://") ||
-    tab.url.startsWith("edge://") ||
-    tab.url.startsWith("about:")
-  ) {
-    addLog("error", "请切换到有题目的网页再扫描");
-    updateStatus("error", "系统页面");
-    scanBtn.disabled = false;
-    return;
-  }
-
-  // 确保 content script 已注入
-  const injected = await ensureContentScriptInjected(tab.id);
-  if (!injected) {
-    addLog("error", "无法连接到页面，请刷新页面后重试");
-    updateStatus("error", "连接失败");
-    scanBtn.disabled = false;
-    return;
-  }
-
-  chrome.tabs.sendMessage(tab.id, { action: "scan", config }, (response) => {
-    scanBtn.disabled = false;
-
-    if (chrome.runtime.lastError) {
-      addLog("error", "连接失败，请刷新页面后重试");
+  syncAnswerOneButton();
+  try {
+    const tab = await queryActiveTab();
+    if (!tab) {
+      addLog("error", "无法获取当前标签页");
       updateStatus("error", "连接失败");
-      return;
+      scanBtn.disabled = false;
+      return 0;
     }
 
-    if (response && response.success) {
-      questionCount.textContent = response.count;
-      hasScanned = true;
-      startBtn.disabled = false;
-      addLog("success", `扫描完成: ${response.count} 题`);
-      updateStatus("ready", "扫描完成");
-      if (response.count > 0 && !isRunning) {
-        addLog("info", "检测到题目，自动开始答题");
-        startAnsweringForTab(tab);
-      }
-    } else {
-      addLog("warning", response?.message || "未发现题目");
-      updateStatus("ready", "未发现题目");
+    if (
+      !tab.url ||
+      tab.url.startsWith("chrome://") ||
+      tab.url.startsWith("chrome-extension://") ||
+      tab.url.startsWith("edge://") ||
+      tab.url.startsWith("about:")
+    ) {
+      addLog("error", "请切换到有题目的网页再扫描");
+      updateStatus("error", "系统页面");
+      scanBtn.disabled = false;
+      return 0;
     }
-  });
+
+    // 确保 content script 已注入
+    const injected = await ensureContentScriptInjected(tab.id);
+    if (!injected) {
+      addLog("error", "无法连接到页面，请刷新页面后重试");
+      updateStatus("error", "连接失败");
+      scanBtn.disabled = false;
+      return 0;
+    }
+
+    return await new Promise((resolve) => {
+      chrome.tabs.sendMessage(tab.id, { action: "scan", config }, (response) => {
+        scanBtn.disabled = false;
+
+        if (chrome.runtime.lastError) {
+          addLog("error", "连接失败，请刷新页面后重试");
+          updateStatus("error", "连接失败");
+          resolve(0);
+          return;
+        }
+
+        if (response && response.success) {
+          questionCount.textContent = response.count;
+          hasScanned = response.count > 0;
+          startBtn.disabled = !hasScanned;
+          addLog("success", `扫描完成: ${response.count} 题`);
+          updateStatus("ready", hasScanned ? "扫描完成" : "未发现题目");
+          if (hasScanned) addLog("info", "扫描完成，点「开始自动答题」开始答题");
+          resolve(response.count);
+        } else {
+          hasScanned = false;
+          startBtn.disabled = true;
+          addLog("warning", response?.message || "未发现题目");
+          updateStatus("ready", "未发现题目");
+          resolve(0);
+        }
+      });
+    });
+  } finally {
+    // 扫描途中「答一题」跟着置灰；扫完、出错、没扫到都按现在的状态恢复
+    syncAnswerOneButton();
+  }
+}
+
+scanBtn.addEventListener("click", () => {
+  scanActiveTab();
 });
 
-async function startAnsweringForTab(tab) {
+// 这个标签页能不能答题：系统页面上没有内容脚本；普通页面连不上内容脚本时先试着补注入。
+// 两种都不行就在面板上说明原因，返回 false
+async function ensureAnswerableTab(tab) {
   // 检查是否是系统页面
   if (
     !tab.url ||
@@ -644,18 +892,23 @@ async function startAnsweringForTab(tab) {
     tab.url.startsWith("about:")
   ) {
     addLog("error", "请切换到有题目的网页");
-    return;
+    return false;
   }
 
   // 确保 content script 已注入
   const injected = await ensureContentScriptInjected(tab.id);
   if (!injected) {
     addLog("error", "无法连接到页面，请刷新页面后重试");
-    return;
+    return false;
   }
+  return true;
+}
+
+async function startAnsweringForTab(tab) {
+  if (!(await ensureAnswerableTab(tab))) return;
 
   // Start
-  const activeModel = await getActiveModel();
+  const activeModel = await AppSettings.getActiveModel();
   const config = {
     baseUrl: activeModel.baseUrl,
     apiKey: activeModel.apiKey,
@@ -679,23 +932,49 @@ async function startAnsweringForTab(tab) {
   );
 }
 
+// 「答一题」：只答本页第一道没答的题。消息不带配置，内容脚本用的是现在的模型；
+// 进行中和结果靠内容脚本推来的状态、日志显示，这里不用等它
+async function answerOneForTab(tab) {
+  if (!(await ensureAnswerableTab(tab))) return;
+  chrome.tabs.sendMessage(tab.id, { action: "answerOne" }, () => {
+    if (chrome.runtime.lastError) addLog("error", "连接中断，请刷新页面后重试");
+  });
+}
+
+answerOneBtn.addEventListener("click", async () => {
+  if (answerOneBtn.disabled) return;
+
+  const tab = await queryActiveTab();
+  if (!tab) {
+    addLog("error", "无法获取当前标签页");
+    return;
+  }
+  await answerOneForTab(tab);
+});
+
 // 2. Start/Pause Toggle
 startBtn.addEventListener("click", async () => {
   if (!hasScanned && !isRunning) return;
 
-  const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (!tabs[0]) {
+  const tab = await queryActiveTab();
+  if (!tab) {
     addLog("error", "无法获取当前标签页");
     return;
   }
-
-  const tab = tabs[0];
 
   if (isRunning) {
     // Pause/Stop
     setRunningState(false);
     addLog("warning", "已暂停答题");
-    chrome.tabs.sendMessage(tab.id, { action: "stop" });
+    chrome.tabs.sendMessage(tab.id, { action: "stop" }, () => {
+      // 标签页里可能没有内容脚本（比如打不开的页面）：读一下 lastError，不留没检查的错误
+      void chrome.runtime.lastError;
+    });
+    // 整页跳转的瞬间页面上的脚本可能已经卸载，「暂停」到不了它那里：让 background 把续答记录也清掉
+    chrome.runtime.sendMessage({ action: "clearAutoNextSession", tabId: tab.id }, () => {
+      // 这条消息是发给 background 的，一定到得了；读一下 lastError，不留没检查的错误
+      void chrome.runtime.lastError;
+    });
   } else {
     await startAnsweringForTab(tab);
   }
@@ -718,6 +997,13 @@ function setRunningState(active) {
     scanBtn.disabled = false;
     updateStatus("ready", "就绪");
   }
+  syncAnswerOneButton();
+}
+
+// 「答一题」能不能点：扫到过题，并且现在没有在跑的东西（扫描中、答题中时扫描按钮是灰的，跟着它）。
+// 按钮亮灰的地方都走这里：运行状态变化、面板重开、扫描收尾
+function syncAnswerOneButton() {
+  answerOneBtn.disabled = !hasScanned || scanBtn.disabled;
 }
 
 // --- Helpers ---
@@ -749,7 +1035,11 @@ clearLogBtn.addEventListener("click", () => {
 });
 
 // Message Listener
-chrome.runtime.onMessage.addListener((message) => {
+chrome.runtime.onMessage.addListener((message, sender) => {
+  // 别的标签页里的内容脚本推来的状态（比如后台标签页在用快捷键答题）和这个面板无关，不理；
+  // 没有 sender.tab 的（扩展自己的页面发来的）照旧处理
+  if (sender && sender.tab && panelTabId !== null && sender.tab.id !== panelTabId) return;
+
   switch (message.type) {
     case "log":
       addLog(message.level, message.text);
@@ -757,6 +1047,13 @@ chrome.runtime.onMessage.addListener((message) => {
     case "updateStats":
       questionCount.textContent = message.questionCount;
       answeredCount.textContent = message.answeredCount;
+      break;
+    case "stateChange":
+      // 状态是内容脚本推过来的（在网页里按快捷键扫描、开始、暂停、答完）：数字和按钮跟着变
+      questionCount.textContent = message.questionCount;
+      answeredCount.textContent = message.answeredCount;
+      hasScanned = message.questionCount > 0;
+      setRunningState(Boolean(message.isRunning));
       break;
     case "complete":
       setRunningState(false);

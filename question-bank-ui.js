@@ -437,6 +437,7 @@
       '/templates/wjx.json',
       '/templates/tencent.json',
       '/templates/wenjuan.json',
+      '/templates/kaoshibao.json',
     ];
 
     const builtIn = await Promise.all(builtInPaths.map(fetchTemplateSafe));

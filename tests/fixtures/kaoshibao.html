@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>考试宝风格测试页</title>
+</head>
+<body>
+  <!--
+    和考试宝在线考试页同构的中性测试页：一页只有一道题，选项是 div.option，里面没有 input。
+    照着内置模板 templates/kaoshibao.json 的选择器写：
+      div.topic 里，.topic-type 是题型文字，.qusetion-box 是题干（末尾带分值），.options-w > .option 是选项。
+    地址栏的 type 参数换题型：single（默认）/ multiple / judge / blank。
+  -->
+  <div id="app"></div>
+
+  <script>
+    (function () {
+      var type = new URLSearchParams(location.search).get("type") || "single";
+
+      var QUESTIONS = {
+        single: { typeText: "单选题", multiple: false, stem: "太阳系中体积最大的行星是哪一颗？", score: 2, options: ["地球", "木星", "火星", "金星"] },
+        multiple: { typeText: "多选题", multiple: true, stem: "下列哪些属于哺乳动物？", score: 3, options: ["鲸鱼", "鲨鱼", "蝙蝠", "企鹅"] },
+        judge: { typeText: "判断题", multiple: false, stem: "地球绕太阳公转一周大约需要一年。", score: 1, options: ["正确", "错误"] },
+        blank: { typeText: "填空题", multiple: false, stem: "水的化学式是什么？", score: 2, options: [] }
+      };
+      var question = QUESTIONS[type];
+
+      var letters = "ABCDEFGH";
+      var answerArea = question.options
+        .map(function (text, index) {
+          return '<div class="option"><span class="before-icon">' + letters[index] + "</span><span>" + text + "</span></div>";
+        })
+        .join("");
+      if (type === "blank") {
+        answerArea = '<textarea placeholder="请输入答案"></textarea>';
+      }
+
+      document.getElementById("app").innerHTML =
+        '<div class="topic no-select">' +
+          '<div class="top-hd exam_modal1">' +
+            '<div class="topic-tit clearfix">' +
+              '<span class="topic-type">' + question.typeText + "</span>" +
+              "<span> 1/40、</span>" +
+              '<div class="qusetion-box">' + question.stem + '<span class="gay">（' + question.score + "分）</span></div>" +
+            "</div>" +
+            '<div class="select-left pull-left options-w' + (question.multiple ? " check-box" : "") + '">' + answerArea + "</div>" +
+            '<p class="ques-mark"></p>' +
+            '<div class="next-preve">' +
+              '<button class="el-button el-button--primary el-button--small">上一题</button>' +
+              '<button class="el-button el-button--primary el-button--small">下一题</button>' +
+            "</div>" +
+          "</div>" +
+        "</div>";
+    })();
+  </script>
+</body>
+</html>

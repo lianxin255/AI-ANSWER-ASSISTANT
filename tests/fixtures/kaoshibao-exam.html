@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>考试宝风格翻页测试页</title>
+</head>
+<body>
+  <!--
+    和考试宝在线考试页同构的翻页测试页：一页一道题，选项是 div.option（里面没有 input，选中的带 class right），
+    点「下一题」原地重渲染下一道，最后一题的「下一题」带原生 disabled。选择器照 templates/kaoshibao.json 写，
+    所以内容脚本走模板扫描，不问模型。
+    地址栏参数：
+      ending=submit   最后一题的「下一题」也能点，点了翻到只有「交卷」的一页
+      pre=1           第一题事先已经选了 A
+      start=N         一打开就停在第 N 题
+      nonav=N         第 N 题不渲染「上一题 / 下一题」那一块（像末页把导航整块去掉了），页面底栏另放一个「下一步」按钮；
+                      它被点了几次记在 window.__strayClicks（不进 __state，别的用例的期望不受影响）
+    点击次数和每题的选中情况记在 window.__state。这个页要当成 https://s.kaoshibao.com/kaoshi/paper/exam/?id=1 打开
+    （用 context.route 把这个地址递成这个文件），模板才认得。
+  -->
+  <div id="app"></div>
+  <!-- nonav=N：题目区域之外另有的「下一步」，和平常页面底部「下一步」那种按钮一样，不是这一题的「下一题」 -->
+  <footer id="site-footer" class="site-footer" hidden><button id="stray" type="button">下一步</button></footer>
+
+  <script>
+    (function () {
+      var params = new URLSearchParams(location.search);
+      var QUESTIONS = [
+        { stem: "太阳系中体积最大的行星是哪一颗？", options: ["地球", "木星", "火星", "金星"] },
+        { stem: "一年之中白天最长的季节是哪一个？", options: ["春天", "夏天", "秋天", "冬天"] },
+        { stem: "《静夜思》的作者是谁？", options: ["李白", "杜甫", "白居易", "王维"] }
+      ];
+      var letters = "ABCD";
+      // start=N：一打开就停在第 N 题（整页跳转过来的页面，接着上一次的位置显示）
+      var startIndex = Math.max(0, Math.min(QUESTIONS.length - 1, (parseInt(params.get("start") || "1", 10) || 1) - 1));
+      var state = {
+        page: startIndex + 1,
+        selected: params.get("pre") === "1" ? ["A"] : [],
+        nextClicks: 0,
+        prevClicks: 0,
+        submitClicks: 0,
+        optionClicks: []
+      };
+      window.__state = state;
+      // nonav=N 的那一页：题目区域之外还有一个「下一步」，点了页面不变，只记次数
+      window.__strayClicks = 0;
+      var index = startIndex;
+      var app = document.getElementById("app");
+
+      function render() {
+        var question = QUESTIONS[index];
+        var last = index === QUESTIONS.length - 1;
+        var noNav = Number(params.get("nonav")) === index + 1;
+        document.getElementById("site-footer").hidden = !noNav;
+        var options = question.options
+          .map(function (text, i) {
+            var chosen = state.selected.indexOf(letters[i]) >= 0;
+            return '<div class="option' + (chosen ? " right" : "") + '"><span class="before-icon">' + letters[i] + "</span><span>" + text + "</span></div>";
+          })
+          .join("");
+        var navigation = noNav
+          ? ""
+          : '<div class="next-preve">' +
+              '<button class="el-button el-button--primary el-button--small' + (index === 0 ? " dis" : "") + '">上一题</button>' +
+              '<button class="el-button el-button--primary el-button--small"' +
+                (last && params.get("ending") !== "submit" ? " disabled" : "") + '>下一题</button>' +
+            "</div>";
+        app.innerHTML =
+          '<div class="topic no-select">' +
+            '<div class="top-hd exam_modal1">' +
+              '<div class="topic-tit clearfix">' +
+                '<span class="topic-type">单选题</span>' +
+                "<span> " + (index + 1) + "/3、</span>" +
+                '<div class="qusetion-box">' + question.stem + '<span class="gay">（2分）</span></div>' +
+              "</div>" +
+              '<div class="select-left pull-left options-w">' + options + "</div>" +
+              '<p class="ques-mark"></p>' +
+              navigation +
+              '<span class="submit-btn">交卷</span>' +
+            "</div>" +
+          "</div>";
+      }
+
+      // ending=submit：最后一题再点「下一题」，翻到只有「交卷」的一页
+      function renderSubmitOnly() {
+        state.page = QUESTIONS.length + 1;
+        app.innerHTML =
+          '<div class="topic no-select">' +
+            '<div class="top-hd exam_modal1"><p class="tip">题目都答完了</p><span class="submit-btn">交卷</span></div>' +
+          "</div>";
+      }
+
+      app.addEventListener("click", function (event) {
+        var option = event.target.closest(".option");
+        if (option) {
+          var letter = option.querySelector(".before-icon").textContent;
+          state.optionClicks.push({ page: state.page, letter: letter });
+          state.selected = [letter];
+          render();
+          return;
+        }
+        if (event.target.closest(".submit-btn")) {
+          state.submitClicks += 1;
+          return;
+        }
+        var button = event.target.closest("button");
+        if (!button) return;
+        if (button.textContent === "下一题") {
+          state.nextClicks += 1;
+          if (index === QUESTIONS.length - 1) {
+            renderSubmitOnly();
+            return;
+          }
+          index += 1;
+          state.page = index + 1;
+          state.selected = [];
+          render();
+        } else if (button.textContent === "上一题") {
+          state.prevClicks += 1;
+        }
+      });
+
+      // nonav=N 那一页底栏的「下一步」：点了页面不变，只记次数
+      document.addEventListener("click", function (event) {
+        if (event.target && event.target.closest && event.target.closest("#stray")) {
+          window.__strayClicks += 1;
+        }
+      });
+
+      render();
+    })();
+  </script>
+</body>
+</html>

@@ -93,6 +93,19 @@
             break;
           }
         }
+      } else if (questionTypes.detectByText) {
+        // 通过题型文字判断类型：先找和文字完全相等的键，对不上再找文字以它开头的键。
+        // 都对不上就是认不出这道题，不再往下按容器选择器猜（各类型的容器往往是同一个）。
+        const detectByText = questionTypes.detectByText;
+        const typeElement = element.querySelector(detectByText.selector);
+        const typeText = typeElement ? this._cleanText(typeElement.textContent) : "";
+        const matchedKey =
+          Object.keys(detectByText.values).find((key) => typeText === key) ||
+          Object.keys(detectByText.values).find((key) => typeText.startsWith(key));
+        if (matchedKey) {
+          questionType = detectByText.values[matchedKey];
+          typeSelectors = questionTypes[questionType];
+        }
       } else {
         // 通过选择器判断类型
         for (const [type, config] of Object.entries(questionTypes)) {
@@ -153,13 +166,24 @@
       );
 
       optionElements.forEach((optionEl, idx) => {
-        // 查找input元素
-        const input = optionEl.querySelector(typeSelectors.optionInput);
-        if (!input) return;
+        // 点击目标：模板指定了 optionInput 时，必须找到这个 input，找不到就跳过这个选项；
+        // 没指定（缺省或 null）时，选项元素本身就是点击目标（如 <div class="option">）
+        const inputSelector = typeSelectors.optionInput;
+        let target = optionEl;
+        if (inputSelector !== undefined && inputSelector !== null) {
+          target = optionEl.querySelector(inputSelector);
+          if (!target) return;
+        }
 
-        // 查找label文本
-        const labelEl = optionEl.querySelector(typeSelectors.optionLabel);
-        let optionText = labelEl ? labelEl.textContent.trim() : "";
+        // 查找选项文字：模板单独指定了 optionText 就从它读，否则读 optionLabel
+        let optionText = "";
+        if (typeSelectors.optionText) {
+          const textEl = optionEl.querySelector(typeSelectors.optionText);
+          optionText = textEl ? textEl.textContent.trim() : "";
+        } else {
+          const labelEl = optionEl.querySelector(typeSelectors.optionLabel);
+          optionText = labelEl ? labelEl.textContent.trim() : "";
+        }
 
         // 提取选项字母
         let optionLabel = String.fromCharCode(65 + idx); // 默认A, B, C...
@@ -175,13 +199,13 @@
         }
 
         // 生成精确选择器
-        const selector = this._generateSelector(input, template);
+        const selector = this._generateSelector(target, template);
 
         options.push({
           label: optionLabel,
           text: optionText,
           selector: selector,
-          element: input,
+          element: target,
         });
       });
 

@@ -1,6 +1,12 @@
 // Background Service Worker
 // Handles API calls to avoid CORS issues
 
+// AI 请求的超时时长（毫秒），默认 90 秒：接口到点还不回包，这次请求就按失败处理（见 fetchWithTimeout）。
+// 这不是给用户的功能：没有设置界面，也不写进存储。它挂在 service worker 的全局上，
+// 是为了让验证脚本（tests/specs/ai-timeout.spec.mjs）把它改短后跑用例；每次请求时读它。
+// service worker 每次重新启动都会重跑这一行，所以改短的值不会留到下一次启动。
+self.aiRequestTimeoutMs = 90000;
+
 // 初始化
 chrome.runtime.onInstalled.addListener(() => {
   // 设置侧边栏行为：点击图标时打开侧边栏
@@ -38,7 +44,33 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     case 'trackStats':
       sendStats(request.event).then(() => sendResponse({ success: true }));
       return true;
+
+    // 内容脚本启动时问自己在哪个标签页里：续答记录按标签页区分
+    case 'getTabId':
+      sendResponse({ tabId: sender.tab ? sender.tab.id : null });
+      break;
+
+    // 面板点「暂停」时用：整页跳转进行中，页面上的脚本可能已经卸载，续答记录只能由这里清
+    case 'clearAutoNextSession':
+      removeAutoNextSession(request.tabId)
+        .then(() => sendResponse({ success: true }))
+        .catch(error => sendResponse({ success: false, error: error.message }));
+      return true;
   }
+});
+
+// ============ 续答会话记录 ============
+// 存在 chrome.storage.local 的 autoNext:<tabId>
+
+async function removeAutoNextSession(tabId) {
+  await chrome.storage.local.remove('autoNext:' + tabId);
+}
+
+// 标签页关掉时把它的续答记录清掉
+chrome.tabs.onRemoved.addListener((tabId) => {
+  removeAutoNextSession(tabId).catch((error) => {
+    console.warn('[AI答题助手] 清除续答记录失败:', error);
+  });
 });
 
 // ============ 题库管理消息处理 ============
@@ -99,6 +131,27 @@ async function handleSetActiveBanks(request, sendResponse) {
 
 // ============ AI API 调用 ============
 
+/** 发 AI 请求，最多等 timeoutMs 毫秒：到点还没回包、或者响应体还没读完，就中止（abort）这次请求，
+ *  换成看得懂的超时错误抛出；其它失败（断网等）原样抛出。
+ *  响应头到了以后交给 readResponse(response) 读响应体，还在同一个计时器里；它的返回值就是本函数的返回值 */
+async function fetchWithTimeout(url, options, timeoutMs, readResponse) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    const response = await fetch(url, { ...options, signal: controller.signal });
+    return await readResponse(response);
+  } catch (error) {
+    // 不是超时触发的中止：原样抛出
+    if (!controller.signal.aborted) throw error;
+
+    console.error('[AI答题助手] API请求超时:', { url: url, timeoutMs: timeoutMs });
+    throw new Error(`请求超时（${timeoutMs / 1000} 秒内没有响应），请检查网络或接口地址`);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function callAI(config, prompt, mode = 'answer') {
   const { baseUrl, apiKey, model } = config;
 
@@ -155,7 +208,8 @@ async function callAI(config, prompt, mode = 'answer') {
 注意：options和optionStart/optionEnd二选一，没有的字段不要包含。`
   };
 
-  const response = await fetch(url, {
+  // 超时时长每次请求时从全局上读（见文件开头）；响应头到了以后，响应体也在这个时限里读完
+  return fetchWithTimeout(url, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -174,48 +228,48 @@ async function callAI(config, prompt, mode = 'answer') {
         }
       ],
     })
-  });
+  }, self.aiRequestTimeoutMs, async (response) => {
+    if (!response.ok) {
+      const errorText = await response.text();
+      let errorMsg = `API请求失败 (${response.status})`;
 
-  if (!response.ok) {
-    const errorText = await response.text();
-    let errorMsg = `API请求失败 (${response.status})`;
+      console.error('[AI答题助手] API请求失败:', {
+        status: response.status,
+        statusText: response.statusText,
+        url: url,
+        response: errorText
+      });
 
-    console.error('[AI答题助手] API请求失败:', {
-      status: response.status,
-      statusText: response.statusText,
-      url: url,
-      response: errorText
-    });
+      try {
+        const errorJson = JSON.parse(errorText);
+        const msg = errorJson.error?.message || errorJson.message || '';
 
-    try {
-      const errorJson = JSON.parse(errorText);
-      const msg = errorJson.error?.message || errorJson.message || '';
-
-      if (response.status === 401) {
-        errorMsg = 'API Key无效，请检查配置';
-      } else if (response.status === 403) {
-        errorMsg = 'API访问被拒绝，请检查: 1)API Key是否有效 2)账户是否有余额 3)API服务是否正常';
-      } else if (response.status === 429) {
-        errorMsg = 'API请求过于频繁，请稍后重试';
-      } else if (response.status === 500 || response.status === 502 || response.status === 503) {
-        errorMsg = 'API服务暂时不可用，请稍后重试';
-      } else if (msg) {
-        errorMsg = `API错误: ${msg}`;
+        if (response.status === 401) {
+          errorMsg = 'API Key无效，请检查配置';
+        } else if (response.status === 403) {
+          errorMsg = 'API访问被拒绝，请检查: 1)API Key是否有效 2)账户是否有余额 3)API服务是否正常';
+        } else if (response.status === 429) {
+          errorMsg = 'API请求过于频繁，请稍后重试';
+        } else if (response.status === 500 || response.status === 502 || response.status === 503) {
+          errorMsg = 'API服务暂时不可用，请稍后重试';
+        } else if (msg) {
+          errorMsg = `API错误: ${msg}`;
+        }
+      } catch (e) {
+        console.error('[AI答题助手] 无法解析错误响应:', errorText);
       }
-    } catch (e) {
-      console.error('[AI答题助手] 无法解析错误响应:', errorText);
+
+      throw new Error(errorMsg);
     }
 
-    throw new Error(errorMsg);
-  }
+    const data = await response.json();
 
-  const data = await response.json();
+    if (!data.choices || !data.choices[0] || !data.choices[0].message) {
+      throw new Error('API返回格式错误');
+    }
 
-  if (!data.choices || !data.choices[0] || !data.choices[0].message) {
-    throw new Error('API返回格式错误');
-  }
-
-  return data.choices[0].message.content;
+    return data.choices[0].message.content;
+  });
 }
 
 // ============ 统计 ============
