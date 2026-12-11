@@ -25,7 +25,6 @@ const SINGLE_CLEAR = `${SINGLE_ITEM} .hotkey-clear`;
 const SINGLE_HINT = `${SINGLE_ITEM} .hotkey-hint`;
 
 const RECORDING_TEXT = "请按下组合键…";
-const HINT_NEEDS_ALT = "请用带 Alt（Mac 上是 ⌥）的组合，Ctrl / ⌘ 开头的多半是浏览器或网站自己要用的键";
 const HINT_DUPLICATE_SCAN = "和「扫描题目」重复了，请换一个组合键";
 const HINT_DUPLICATE_TOGGLE = "和「开始 / 暂停」重复了，请换一个组合键";
 const HINT_DUPLICATE_SINGLE = "和「答一题」重复了，请换一个组合键";
@@ -623,10 +622,10 @@ test("Q11 三行之间互相查重：在「扫描题目」那一行录「答一�
 });
 
 // 会让它失败的生产代码改动：
-//   - popup.js 录制「答一题」时不调 AppSettings.recorderRejection（Ctrl+KeyP 被收下）；
+//   - popup.js 录制「答一题」时重新加回 AppSettings.recorderRejection 这类检查（Ctrl+KeyP 被拒）；
 //   - modules/app-settings.js 的 getHotkeys 缺 single 时不补默认值（旧存储升级上来这一行显示「未设置」），
 //     或者把补出来的默认值写回了存储。
-test("Q11 「答一题」这一行只收带 Alt 的组合：Ctrl+KeyP 不收并在行内说明理由，存储不变；旧存储里没有 single 时这一行显示默认的 ⌥Q，也不往存储里补写", async () => {
+test("Q11 「答一题」这一行不限制修饰键：Ctrl+KeyP 能录、写进存储并显示；旧存储里没有 single 时这一行显示默认的 ⌥Q，也不往存储里补写", async () => {
   const ext = await launchExtension();
   const panel = await openPanel(ext.context, ext.extensionId);
   try {
@@ -638,15 +637,17 @@ test("Q11 「答一题」这一行只收带 Alt 的组合：Ctrl+KeyP 不收并�
     await waitText(panel, SINGLE_RECORD, DEFAULT_KEYS.single);
     equal(await readStoredHotkeys(panel), oldStorage, "显示的是默认值，存储里没有多出 single 这一项");
 
-    // Ctrl+KeyP：不收，停在录制，行内说明理由
+    // Ctrl+KeyP：现在照收，写进存储并立刻显示
     await panel.click(SINGLE_RECORD);
     await waitText(panel, SINGLE_RECORD, RECORDING_TEXT);
     await panel.keyboard.press("Control+KeyP");
-    await waitText(panel, SINGLE_HINT, HINT_NEEDS_ALT);
-    equal(await panel.locator(SINGLE_RECORD).textContent(), RECORDING_TEXT, "按 Ctrl+KeyP：还停在录制状态");
-    equal(await readStoredHotkeys(panel), oldStorage, "按 Ctrl+KeyP：存储不变");
-    await panel.keyboard.press("Escape");
-    await waitText(panel, SINGLE_RECORD, DEFAULT_KEYS.single);
+    await waitStoredHotkeys(
+      panel,
+      { ...oldStorage, single: "Ctrl+KeyP" },
+      "按 Ctrl+KeyP：写进了存储（另外两项不动）",
+    );
+    await waitText(panel, SINGLE_RECORD, IS_MAC ? "⌃P" : "Ctrl+P");
+    equal(await panel.locator(SINGLE_HINT).textContent(), "", "录下以后行内没有提示");
   } finally {
     await ext.close();
   }
@@ -1216,6 +1217,207 @@ test("Q12 自动流程出错停住时按 ⌥Q：这一道答上、不点「下�
       1,
       "没有再报一次「作答出错」",
     );
+  } finally {
+    await teardown();
+  }
+});
+
+// ---- Q13–Q15：答一题不说假话 ----
+
+/** 面板日志里包含这段文字的那一条（带级别 class，用来核对 info / warning） */
+function findPanelLogItem(panel, text) {
+  return panel.evaluate((text) => {
+    const item = Array.from(document.querySelectorAll("#logContent .log-item")).find((node) =>
+      node.innerText.includes(text),
+    );
+    return item ? { text: item.innerText.replace(/\s+/g, " ").trim(), level: item.className } : null;
+  }, text);
+}
+
+/** 在扩展的题库管理页里建一个题库并绑定到测试站点（同 question-bank.spec 的手法） */
+async function bindLocalBank(env, questions) {
+  const bankPage = await env.ext.context.newPage();
+  await bankPage.goto(`chrome-extension://${env.ext.extensionId}/question-bank.html`);
+  return bankPage.evaluate(async (questions) => {
+    const bankId = await window.QuestionBankManager.importBank("仅题库用例.csv", questions, "multi_column");
+    await window.QuestionBankManager.setBinding("127.0.0.1", "本地回归站点", [bankId]);
+    return bankId;
+  }, questions);
+}
+
+// 会让它失败的生产代码改动：
+//   - content.js 的 answerLoop 在 applyAnswerDirectly 回来后无条件 question.answered = true：
+//     模型回「B. 巴黎」时选项没点上，却提示「已答第 1 题」、已答数涨了；
+//   - 答完不对照页面核对：模型回一个对不上任何选项的乱答案，也当成答上；
+//   - 归一得太松：整个答案能精确对上选项时还去取开头的字母。
+test("Q13 ⌥Q 核对答案真的落到了页面上：模型回「B. 巴黎」也点中 B 并留一句归一；对不上任何选项的乱答案不当成答上、已答数不涨，提示答案没填到页面上", async () => {
+  const env = await setupMulti();
+  const { ai, page, panel, tabId, teardown } = env;
+  try {
+    // 模型回「B. 巴黎」：先归一成 B，再点中选项 B
+    ai.setAnalyze(ANALYZE_RESULT);
+    ai.setAnswers([{ type: "single", answer: "B. 巴黎", explanation: "法国的首都是巴黎" }, ...ANSWERS.slice(1)]);
+    let mark = await toastMark(page);
+    await page.keyboard.press(SINGLE_KEY);
+    await waitToast(page, "已答第 1 题", "模型回「B. 巴黎」", mark);
+    equal(await readMultiState(page), Q1_ANSWERED, "选项 B 真的被选中了，别的题没动");
+    equal(await readContentStatus(panel, tabId), { questionCount: 4, answeredCount: 1, isRunning: false }, "只答了 1 道，答完不在运行");
+    await waitPanelLog(panel, "已按开头的字母", "日志里留了归一的说明");
+
+    // 换一页重新来：模型回一个对不上任何选项的乱答案
+    await reloadMulti(env, page, tabId);
+    ai.setAnalyze(ANALYZE_RESULT);
+    ai.setAnswers([{ type: "single", answer: "不知道", explanation: "不确定" }, ...ANSWERS.slice(1)]);
+    mark = await toastMark(page);
+    await page.keyboard.press(SINGLE_KEY);
+    await waitToast(page, "第 1 题的答案没有填到页面上，可以再按一次重试", "乱答案", mark);
+    equal(await readMultiState(page), NOTHING_ANSWERED, "选项一个都没点上，页面没动");
+    equal(await readContentStatus(panel, tabId), { questionCount: 4, answeredCount: 0, isRunning: false }, "没标已答，已答数没涨");
+    await waitPanelLog(panel, "第 1 题的答案没有填到页面上", "面板日志也照实说");
+    const texts = await toastTextsSince(page, mark);
+    equal(
+      texts.filter((text) => text.includes("已答第 1 题")),
+      [],
+      "没答上就不显示「已答第 1 题」",
+    );
+  } finally {
+    await teardown();
+  }
+});
+
+// 会让它失败的生产代码改动：
+//   - content.js 的 answerOne 在 await 上一轮之后不再判一次题新不新：上一轮在途的答案答完、页面自己跳到下一题，
+//     这一轮拿着旧题目的列表空转，答眼前的新题成了「本页的题都答完了」；
+//   - answerLoop 在 handled === 0 时覆盖 pageRun.fingerprint：新题被误判成「和刚答完时一模一样」，
+//     以后再按也一直说「本页的题都答完了」。
+test("Q14 选完自动跳题的页面：自动答题进行中暂停、马上按 ⌥Q，答的是眼前的新题；再按一次也正常，不再出现「本页的题都答完了」", async () => {
+  const env = await setupPanel();
+  const { ai, panel, teardown } = env;
+  try {
+    ai.setAnalyze(NEXT_ANALYZE_RESULT);
+    ai.setAnswers([{ ...ANSWER_PAGE_1, delayMs: 2500 }, ANSWER_PAGE_2, ANSWER_PAGE_3]);
+    const { page, tabId } = await openFlow(env, "auto=1");
+
+    // 选中就自动跳到下一题：自动答题进行中按暂停，紧接着按 ⌥Q（上一轮的答案还在路上）
+    await scanThenStart(page);
+    await waitFor(() => kinds(ai.requests).includes("answer"), { label: "第 1 题的答题请求已经发出" });
+    const mark = await toastMark(page);
+    await page.keyboard.press(TOGGLE_KEY);
+    await page.keyboard.press(SINGLE_KEY);
+    await waitToast(page, "已答第 1 题", "暂停后马上按 ⌥Q", mark);
+
+    // 上一轮在途的答案答完第 1 题、页面自己跳到第 2 题；⌥Q 重新扫描后答的是眼前这道（C），页面随即跳到第 3 题
+    equal(
+      kinds(ai.requests),
+      ["analyze", "answer", "analyze", "answer"],
+      "上一轮的答案答第 1 题；⌥Q 重新扫描一次、再答第 2 题",
+    );
+    equal(
+      await readFlow(page),
+      {
+        stem: "3. 2 + 2 等于几？",
+        checked: [
+          ["A", false],
+          ["B", false],
+          ["C", false],
+          ["D", false],
+        ],
+        clicks: NOTHING_CLICKED,
+      },
+      "第 2 题的 C 选完后页面自动跳到第 3 题（还没答）",
+    );
+    equal(await readContentStatus(panel, tabId), { questionCount: 1, answeredCount: 1, isRunning: false }, "答完不在运行");
+    const firstTexts = await toastTextsSince(page, mark);
+    equal(firstTexts.filter((text) => text.includes("本页的题都答完了")), [], "没有说「本页的题都答完了」");
+
+    // 再按一次：重新扫描，答第 3 题（D）。这次是最后一题，选完停在原处
+    await waitNoPageToast(page);
+    const secondMark = await toastMark(page);
+    await page.keyboard.press(SINGLE_KEY);
+    await waitToast(page, "已答第 1 题", "再按一次 ⌥Q", secondMark);
+    equal(
+      await readFlow(page),
+      {
+        stem: "3. 2 + 2 等于几？",
+        checked: [
+          ["A", false],
+          ["B", false],
+          ["C", false],
+          ["D", true],
+        ],
+        clicks: NOTHING_CLICKED,
+      },
+      "第 3 题答的是 D；「下一题」「交卷」都没点",
+    );
+    equal(
+      kinds(ai.requests),
+      ["analyze", "answer", "analyze", "answer", "analyze", "answer"],
+      "每按一次都是先扫描再答一道，没有空转",
+    );
+    equal(
+      (await toastTextsSince(page, secondMark)).filter((text) => text.includes("本页的题都答完了")),
+      [],
+      "再按一次也没有说「本页的题都答完了」",
+    );
+  } finally {
+    await teardown();
+  }
+});
+
+// 会让它失败的生产代码改动：
+//   - content.js 的 answerLoop 在「仅题库」策略下先 handled += 1 再判匹配：没匹配的题也消耗掉 maxAnswers: 1，
+//     答一题永远停在第一道题库里没有的题；
+//   - 一道都没匹配上、循环走完时 answerOne 分不清「题都答完了」和「剩下的题都不在题库里」，
+//     或者提示里带「重试」。
+test("Q15 仅题库策略下按 ⌥Q：跳过本地没匹配的题去答下一道；剩下的题都不在题库里时照实说、不提重试、不调 AI", async () => {
+  const env = await setupMulti();
+  const { ai, page, panel, tabId, teardown } = env;
+  try {
+    // 题库里只有第 2 题（多选），第 1、3、4 题都不在题库里
+    await bindLocalBank(env, [
+      {
+        type: "multiple",
+        stem: "下列哪些是编程语言？（多选）",
+        options: [
+          { label: "A", text: "Python" },
+          { label: "B", text: "HTML" },
+          { label: "C", text: "JavaScript" },
+          { label: "D", text: "CSS" },
+        ],
+        answer: ["A", "C"],
+      },
+    ]);
+    await panel.selectOption("#answerStrategy", "local_only");
+    ai.setAnalyze(ANALYZE_RESULT);
+    // 仅题库策略下不该来要答案：真来了模拟 AI 会报错
+    ai.setAnswers([]);
+
+    // 第 1 题不在题库里：跳过，答第 2 题
+    let mark = await toastMark(page);
+    await page.keyboard.press(SINGLE_KEY);
+    await waitToast(page, "已答第 2 题", "仅题库：第 1 题没匹配上，答第 2 题", mark);
+    equal(await readMultiState(page), multiState({ "q2-a": true, "q2-c": true }), "第 1 题没动，第 2 题按题库答案勾上 A、C");
+    equal(await readContentStatus(panel, tabId), { questionCount: 4, answeredCount: 1, isRunning: false }, "只答了 1 道");
+    equal(kinds(ai.requests), ["analyze"], "扫描一次，没有答题请求");
+    await waitPanelLog(panel, "第 1 题本地未匹配，按策略跳过", "日志里说明跳过了第 1 题");
+
+    // 剩下的题（第 1、3、4 题）都不在题库里：照实说，不提重试，不调 AI
+    await waitNoPageToast(page);
+    mark = await toastMark(page);
+    const before = ai.requests.length;
+    await page.keyboard.press(SINGLE_KEY);
+    await waitToast(page, "剩下的题都不在题库里", "剩下的题都不在题库里", mark);
+    await page.waitForTimeout(1000);
+    equal(ai.requests.length, before, "没有新的扫描或答题请求");
+    equal(await readContentStatus(panel, tabId), { questionCount: 4, answeredCount: 1, isRunning: false }, "已答数不变，不在运行");
+    equal(await readMultiState(page), multiState({ "q2-a": true, "q2-c": true }), "页面没再动");
+    const item = await waitFor(() => findPanelLogItem(panel, "剩下的题都不在题库里"), {
+      label: "面板日志里有「剩下的题都不在题库里」",
+    });
+    ok(item.level.includes("log-info"), `提示是 info 级别（实际 class：${item.level}）`);
+    const texts = await toastTextsSince(page, mark);
+    equal(texts, ["剩下的题都不在题库里"], "这一下只有这一条提示");
+    ok(!texts.some((text) => text.includes("重试")), "提示里不提「重试」");
   } finally {
     await teardown();
   }

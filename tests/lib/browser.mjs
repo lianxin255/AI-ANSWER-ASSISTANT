@@ -180,14 +180,26 @@ export async function launchExtension() {
   };
 }
 
-/** 把面板页（chrome-extension://<id>/popup.html）当标签页打开 */
-export async function openPanel(context, extensionId) {
+/**
+ * 把面板页（chrome-extension://<id>/popup.html）当标签页打开。
+ * asSidePanel：模拟真侧栏——侧栏不是标签页，chrome.tabs.getCurrent 回 undefined。
+ * 只有用到「面板跟随活动标签页」的用例才需要它；默认不改变标签页开头的行为。
+ */
+export async function openPanel(context, extensionId, { asSidePanel = false } = {}) {
   const panel = await context.newPage();
   panel.on("pageerror", (error) => note(`面板页报错 | ${error.message}`));
   await panel.exposeFunction("__aaaPanelLog", (lines) => lines.forEach(panelLog));
   await panel.exposeFunction("__aaaInjectionAttempted", (files) => note(`面板尝试按文件补注入内容脚本：${files.join(", ")}`));
   await panel.addInitScript(installWatchers);
   await panel.addInitScript(watchPanelLog);
+  if (asSidePanel) {
+    // 真侧栏不在标签页里：让面板页以为自己的 chrome.tabs.getCurrent 是空的
+    await panel.addInitScript(() => {
+      chrome.tabs.getCurrent = (callback) => {
+        if (typeof callback === "function") callback(undefined);
+      };
+    });
+  }
   await panel.goto(`chrome-extension://${extensionId}/popup.html`);
   return panel;
 }

@@ -42,16 +42,252 @@ const clearLogBtn = document.getElementById("clearLog");
 // State
 let isRunning = false;
 let hasScanned = false;
+// 内容脚本正在扫描（从它推来的 stateChange 里知道）：扫描期间三个动作按钮都置灰
+let isScanning = false;
 
-// 这个面板当前对应的标签页：每次问浏览器「现在活动的是哪个标签页」时记下来。
+// 这个面板当前对应的标签页：跟着浏览器的活动标签页走（chrome.tabs.onActivated）。
 // 内容脚本推来的消息带着它所在的标签页；不是这个标签页的（比如别的标签页在后台用快捷键答题）和这个面板无关
 let panelTabId = null;
+// 绑定标签页最后一次知道的网址：扫描时判断是不是系统页面、查站点题库绑定都要用
+let panelTabUrl = "";
+// 面板自己所在的标签页 id（真侧栏不是标签页，这里是 null）。自己变成活动标签页时不跟着换绑
+let selfTabId = null;
 
 // 当前活动的标签页（没有就返回 null），顺便记住它
 async function queryActiveTab() {
   const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (tabs[0]) panelTabId = tabs[0].id;
+  if (tabs[0]) {
+    panelTabId = tabs[0].id;
+    panelTabUrl = tabs[0].url || "";
+  }
   return tabs[0] || null;
+}
+
+// 面板当前绑定的标签页。绑定过就只按 id 取最新信息，不再问「现在活动的是谁」：
+// 发消息那一刻用户可能已经切走了，按活动标签页发会把动作落到别的页面上
+async function getBoundTab() {
+  if (panelTabId === null) return queryActiveTab();
+  const tabId = panelTabId;
+  let url = panelTabUrl;
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    if (tab && tab.url) {
+      url = tab.url;
+      // 按 id 取到的是最新网址：顺手更新绑定缓存（期间可能已经切走，只更新还绑着的那个）
+      if (tabId === panelTabId) panelTabUrl = url;
+    }
+  } catch (_error) {
+    // 标签页已经关了：保留最后一次知道的网址，让扫描的失败分支照实说明
+  }
+  return { id: tabId, url };
+}
+
+// 没有内容脚本、也不该往上注入的页面
+function isRestrictedUrl(url) {
+  return (
+    !url ||
+    url.startsWith("chrome://") ||
+    url.startsWith("chrome-extension://") ||
+    url.startsWith("edge://") ||
+    url.startsWith("about:")
+  );
+}
+
+// ---- 面板跟随活动标签页 ----
+// 真侧栏是常驻的，切换标签页不会重新打开面板。不跟的话面板会一直挂着旧标签页的状态：
+// 点「暂停」时 stop 发到新标签页，原来那一轮没停，它的状态推送又被消息过滤丢掉，面板写「已暂停」是假的
+
+function getTabInfo(tabId) {
+  return new Promise((resolve) => {
+    try {
+      chrome.tabs.get(tabId, (tab) => {
+        void chrome.runtime.lastError;
+        resolve(tab || null);
+      });
+    } catch (_error) {
+      resolve(null);
+    }
+  });
+}
+
+// 问一个标签页的内容脚本现在的状态；连不上（没有内容脚本、标签页已经关了）回 null
+function requestTabStatus(tabId) {
+  return new Promise((resolve) => {
+    chrome.tabs.sendMessage(tabId, { action: "getStatus" }, (response) => {
+      if (chrome.runtime.lastError) {
+        resolve(null);
+        return;
+      }
+      resolve(response || null);
+    });
+  });
+}
+
+// 切换标签页的瞬间：先清掉旧标签页的数字和按钮，等新标签页回话再填。
+// 不能把旧标签页的「答题中」挂在新标签页上
+function showConnectingState() {
+  questionCount.textContent = "0";
+  answeredCount.textContent = "0";
+  hasScanned = false;
+  isRunning = false;
+  isScanning = false;
+  startBtn.disabled = true;
+  scanBtn.disabled = true;
+  startBtnText.textContent = "开始自动答题";
+  startBtn.classList.remove("btn-warning");
+  startBtn.classList.add("btn-dark");
+  updateStatus("running", "连接中...");
+  syncAnswerOneButton();
+}
+
+// 这个标签页没法接上（系统页面、已经关掉、没有内容脚本）：数字归 0，开始 / 答一题置灰，
+// 「扫描」恢复可点：用户再点一次会得到准确的失败说明
+function showDisconnectedState(statusText) {
+  questionCount.textContent = "0";
+  answeredCount.textContent = "0";
+  hasScanned = false;
+  isRunning = false;
+  isScanning = false;
+  startBtn.disabled = true;
+  scanBtn.disabled = false;
+  startBtnText.textContent = "开始自动答题";
+  startBtn.classList.remove("btn-warning");
+  startBtn.classList.add("btn-dark");
+  updateStatus("error", statusText);
+  syncAnswerOneButton();
+}
+
+// 把 getStatus 的回话画到面板上：题数、已答数、运行态、扫描态和按钮亮灰一起换
+function applyStatusResponse(response, { initial = false } = {}) {
+  if (!response) {
+    showDisconnectedState("连接失败");
+    return;
+  }
+
+  const count = Number(response.questionCount) || 0;
+  questionCount.textContent = count;
+  answeredCount.textContent = Number(response.answeredCount) || 0;
+  hasScanned = count > 0;
+
+  if (response.isScanning) {
+    setScanningState(true);
+    return;
+  }
+
+  setRunningState(Boolean(response.isRunning));
+  if (!response.isRunning) {
+    // 重开面板时保持原来的「等待开始」，不要凭空冒出「就绪」
+    updateStatus("ready", hasScanned ? "就绪" : "等待开始");
+  }
+
+  if (initial) {
+    if (response.isRunning) {
+      addLog("info", "检测到正在运行的任务");
+    } else if (hasScanned) {
+      addLog("info", "检测到已扫描题目，可以开始");
+    }
+  }
+}
+
+// 换到 tabId：同步换绑（旧标签页的消息从这一刻起都丢掉），再异步问新标签页的状态
+async function followTab(tabId) {
+  if (tabId === selfTabId) return;
+  panelTabId = tabId;
+  panelTabUrl = "";
+  showConnectingState();
+
+  const tab = await getTabInfo(tabId);
+  if (tabId !== panelTabId) return; // 等的时候又切走了
+  if (!tab) {
+    showDisconnectedState("连接失败");
+    return;
+  }
+
+  panelTabUrl = tab.url || "";
+  checkSiteBinding(panelTabUrl);
+
+  if (isRestrictedUrl(tab.url)) {
+    showDisconnectedState("系统页面");
+    return;
+  }
+
+  const response = await requestTabStatus(tabId);
+  if (tabId !== panelTabId) return; // 回话回来之前又切走了，这次的结果作废
+  applyStatusResponse(response);
+}
+
+// 同一个标签页整页跳转（或者换了网址）：重新问一次状态，接上续答会话，别停在旧的「答题中」
+async function refreshTabStatus(tabId) {
+  const tab = await getTabInfo(tabId);
+  if (tabId !== panelTabId) return;
+  if (!tab) {
+    showDisconnectedState("连接失败");
+    return;
+  }
+
+  panelTabUrl = tab.url || panelTabUrl;
+  if (isRestrictedUrl(tab.url)) {
+    showDisconnectedState("系统页面");
+    return;
+  }
+
+  const response = await requestTabStatus(tabId);
+  if (tabId !== panelTabId) return;
+  applyStatusResponse(response);
+}
+
+function setupTabTracking() {
+  chrome.tabs.onActivated.addListener(({ tabId }) => {
+    if (tabId === selfTabId) return;
+    followTab(tabId).catch((error) => {
+      console.warn("[popup] 跟随标签页失败:", error);
+      if (tabId === panelTabId) showDisconnectedState("连接失败");
+    });
+  });
+
+  chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+    if (tabId !== panelTabId) return;
+    // 只有整页跳转才重新问：标题变化、favicon 变化不用管
+    const navigated = changeInfo.status === "complete" || typeof changeInfo.url === "string";
+    if (!navigated) return;
+    if (typeof changeInfo.url === "string") {
+      panelTabUrl = changeInfo.url;
+      checkSiteBinding(changeInfo.url);
+    }
+    refreshTabStatus(tabId).catch((error) => {
+      console.warn("[popup] 刷新标签页状态失败:", error);
+      if (tabId === panelTabId) showDisconnectedState("连接失败");
+    });
+  });
+
+  if (chrome.windows && chrome.windows.onFocusChanged) {
+    chrome.windows.onFocusChanged.addListener((windowId) => {
+      if (windowId === chrome.windows.WINDOW_ID_NONE) return;
+      chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+        void chrome.runtime.lastError;
+        const tab = tabs && tabs[0];
+        if (tab && tab.id !== panelTabId) {
+          followTab(tab.id).catch(() => {});
+        }
+      });
+    });
+  }
+}
+
+// 先确认面板自己是不是一个标签页：真侧栏不是标签页（getCurrent 回 undefined），
+// 把 popup.html 当普通标签页打开时（调试 / 测试）它是。
+// 只有真侧栏才跟随活动标签页：普通标签页形态下面板自己就是活动标签页，跟在后面的标签页会来回切；
+// 普通标签页形态仍是「打开时绑定哪个标签页就只认它」，内容脚本消息过滤保持原样
+try {
+  chrome.tabs.getCurrent((tab) => {
+    void chrome.runtime.lastError;
+    selfTabId = tab ? tab.id : null;
+    if (selfTabId === null) setupTabTracking();
+  });
+} catch (_error) {
+  // 拿不到自己是不是标签页：按真侧栏处理（跟随）
+  selfTabId = null;
+  setupTabTracking();
 }
 
 // Initialize
@@ -60,26 +296,11 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   // Check active session
   const tab = await queryActiveTab();
-  if (tab) {
-    chrome.tabs.sendMessage(tab.id, { action: "getStatus" }, (response) => {
-      if (chrome.runtime.lastError) return;
+  if (!tab) return;
 
-      if (response) {
-        questionCount.textContent = response.questionCount || 0;
-        answeredCount.textContent = response.answeredCount || 0;
-
-        if (response.isRunning) {
-          setRunningState(true);
-          addLog("info", "检测到正在运行的任务");
-        } else if (response.questionCount > 0) {
-          hasScanned = true;
-          startBtn.disabled = false;
-          syncAnswerOneButton();
-          addLog("info", "检测到已扫描题目，可以开始");
-        }
-      }
-    });
-  }
+  const response = await requestTabStatus(tab.id);
+  // 刚打开、内容脚本还没就位时保持默认的「等待开始」，不要先报错
+  if (response) applyStatusResponse(response, { initial: true });
 });
 
 // --- Modal Logic ---
@@ -194,23 +415,41 @@ openBankBtn.addEventListener("click", () => {
   window.location.href = "question-bank.html";
 });
 
-// 检查当前站点是否有关联题库
-async function checkSiteBinding() {
-  const tab = await queryActiveTab();
-  if (!tab || !tab.url) return;
+// 检查当前站点是否有关联题库。切换标签页、整页跳转以后都要按新网址重新查一次
+async function checkSiteBinding(url) {
+  let siteUrl = url;
+  if (!siteUrl) {
+    const tab = await getBoundTab();
+    if (!tab || !tab.url) return;
+    siteUrl = tab.url;
+  }
 
   try {
     const response = await chrome.runtime.sendMessage({
       action: 'getBindingForUrl',
-      url: tab.url
+      url: siteUrl
     });
+
+    // 查的时候面板又切走了：这次结果属于旧站点，不要画到新站点上（新站点会再查一次）
+    if (siteUrl !== panelTabUrl) return;
 
     if (response && response.success && response.binding) {
       renderBankSelector(response.binding);
+    } else {
+      // 新站点没有绑定：把上一个站点的题库列表收起来
+      hideBankSelector();
     }
   } catch (e) {
     console.log('[popup] 题库关联检查失败:', e);
+    hideBankSelector();
   }
+}
+
+function hideBankSelector() {
+  const selector = document.getElementById("bankSelector");
+  const list = document.getElementById("bankCheckboxList");
+  if (selector) selector.style.display = "none";
+  if (list) list.innerHTML = "";
 }
 
 function renderBankSelector(binding) {
@@ -356,6 +595,21 @@ function hotkeyLabel(combo) {
   return combo ? AppSettings.comboToDisplay(combo) : "未设置";
 }
 
+// 三行里和别的行用了同一个键：在行内说清楚按下去先执行哪个（扫描 > 开始 / 暂停 > 答一题）。
+// 每次画界面时现算，不进 hotkeyHints：录制被拒的提示优先，clearHotkeyHints 也不会把它清掉
+function duplicateHotkeyHint(action) {
+  const combo = hotkeys[action];
+  if (!combo) return "";
+  const winner = HOTKEY_ACTIONS.find((item) => hotkeys[item.action] === combo);
+  if (!winner) return "";
+  const other =
+    winner.action === action
+      ? HOTKEY_ACTIONS.find((item) => item.action !== action && hotkeys[item.action] === combo)
+      : winner;
+  if (!other) return "";
+  return `和「${other.name}」是同一个键，按了先${winner.short}`;
+}
+
 function renderHotkeys() {
   if (!hotkeys) return;
   for (const { action } of HOTKEY_ACTIONS) {
@@ -363,7 +617,7 @@ function renderHotkeys() {
     const recording = recordingAction === action;
     recordBtn.textContent = recording ? "请按下组合键…" : hotkeyLabel(hotkeys[action]);
     recordBtn.classList.toggle("recording", recording);
-    hint.textContent = hotkeyHints[action];
+    hint.textContent = hotkeyHints[action] || duplicateHotkeyHint(action);
   }
   const summary = HOTKEY_ACTIONS.map(({ action, short }) => `${hotkeyLabel(hotkeys[action])} ${short}`);
   hotkeyText.textContent = `快捷键：${summary.join(" · ")}`;
@@ -452,21 +706,17 @@ document.addEventListener(
     };
     const combo = AppSettings.eventToCombo(event);
     if (!combo) {
-      reject("请按住 Ctrl、Alt 或 ⌘ / Win 再按其它的键");
+      // 空串只有两种情况：主键不成立（修饰键自己、Unidentified、code 为空），
+      // 或者单独按了 Enter / Tab / 空格 / 方向键这类导航键——后者要配上修饰键才能录
+      reject("这个键不能单独录：请换字母、数字、F1–F12，或加上 Ctrl / Alt / Shift / ⌘ 一起按");
       return;
     }
-    // 带了 Ctrl / Alt / ⌘ 的键：不让它再去做浏览器自己的事（比如 Alt+← 后退）
+    // 录下来的键不让它再去做浏览器自己的事（比如 Alt+← 后退）
     event.preventDefault();
     // 和别的任何一行重复都不收：三行里只要有一行已经是这个组合就拦下
     const other = HOTKEY_ACTIONS.find((item) => item.action !== action && combo === hotkeys[item.action]);
     if (other) {
       reject(`和「${other.name}」重复了，请换一个组合键`);
-      return;
-    }
-    // 浏览器自己要用的键、不带 Alt 的组合不收：只拦录制这一步，已经存好的照常用
-    const rejection = AppSettings.recorderRejection(combo);
-    if (rejection) {
-      reject(rejection);
       return;
     }
     // 录完这个键就不归快捷键监听管了：writeHotkey 会同步结束录制，同一次按键不能顺势触发扫描 / 答题
@@ -484,12 +734,16 @@ function onPanelHotkey(event) {
   if (!hotkeys) return;
   if (AppSettings.isIgnoredEvent(event) || AppSettings.isIgnoredTarget(event.target)) return;
 
-  // 几个键设成一样时：扫描优先，其次是开始 / 暂停，最后是答一题
+  // 几个键设成一样时：扫描优先，其次是开始 / 暂停，最后是答一题。
+  // 答题中扫描按钮是灰的：同一个键还绑了开始 / 暂停时，这一下就是暂停（别再空按一下什么都不做）
   if (AppSettings.matchesHotkey(event, hotkeys.scan)) {
     event.preventDefault();
     event.stopPropagation();
-    if (!scanBtn.disabled) scanBtn.click();
-    return;
+    if (!scanBtn.disabled) {
+      scanBtn.click();
+      return;
+    }
+    if (!isRunning) return; // 扫描中（或按钮灰着但没在答题）：不往下走
   }
   const toggleMatch = AppSettings.matchesHotkey(event, hotkeys.toggle);
   if (!toggleMatch && !AppSettings.matchesHotkey(event, hotkeys.single)) return;
@@ -509,9 +763,13 @@ function onPanelHotkey(event) {
   // 还没扫到题：这个按钮点不了。扫描现在只识别不答题，扫到了要替用户把按钮也按下去，
   // 一键全自动的用法才和以前一样
   if (scanBtn.disabled) return;
-  scanActiveTab().then((count) => {
-    if (count > 0) button.click();
-  });
+  scanActiveTab()
+    .then((count) => {
+      if (count > 0) button.click();
+    })
+    .catch((error) => {
+      addLog("error", `扫描失败：${(error && error.message) || error}`);
+    });
 }
 document.addEventListener("keydown", onPanelHotkey, true);
 
@@ -797,58 +1055,57 @@ async function injectContentScript(tabId) {
   }
 }
 
-// 1. Scan：只识别，不答题。扫到几题就更新面板，「开始自动答题」跟着可点。
-// 返回扫到的题数（没扫到、出错都是 0），面板上的快捷键要接着开始答题时用得上
-async function scanActiveTab() {
-  const activeModel = await AppSettings.getActiveModel();
-  const config = {
-    baseUrl: activeModel.baseUrl,
-    apiKey: activeModel.apiKey,
-    model: activeModel.model,
-  };
+// 扫描失败：这个页面的旧结果不再算数，开始 / 答一题置灰，日志照实写
+function failScan(level, message, statusText) {
+  hasScanned = false;
+  questionCount.textContent = "0";
+  startBtn.disabled = true;
+  addLog(level, message);
+  updateStatus(level === "warning" ? "ready" : "error", statusText);
+  syncAnswerOneButton();
+}
 
-  addLog("info", "正在扫描题目...");
-  updateStatus("running", "扫描中...");
+// 1. Scan：只识别，不答题。扫到几题就更新面板，「开始自动答题」跟着可点。
+// 返回扫到的题数（没扫到、出错都是 0），面板上的快捷键要接着开始答题时用得上。
+// 整段包在 try/finally 里：任何一步抛错（读配置、取标签页）都要让按钮复位，不能永久卡灰
+async function scanActiveTab() {
   scanBtn.disabled = true;
+  startBtn.disabled = true;
   syncAnswerOneButton();
   try {
-    const tab = await queryActiveTab();
+    const activeModel = await AppSettings.getActiveModel();
+    const config = {
+      baseUrl: activeModel.baseUrl,
+      apiKey: activeModel.apiKey,
+      model: activeModel.model,
+    };
+
+    addLog("info", "正在扫描题目...");
+    updateStatus("running", "扫描中...");
+
+    // 用面板当前绑定的标签页：切换标签页以后扫描的也是屏幕上那一个
+    const tab = await getBoundTab();
     if (!tab) {
-      addLog("error", "无法获取当前标签页");
-      updateStatus("error", "连接失败");
-      scanBtn.disabled = false;
+      failScan("error", "无法获取当前标签页", "连接失败");
       return 0;
     }
 
-    if (
-      !tab.url ||
-      tab.url.startsWith("chrome://") ||
-      tab.url.startsWith("chrome-extension://") ||
-      tab.url.startsWith("edge://") ||
-      tab.url.startsWith("about:")
-    ) {
-      addLog("error", "请切换到有题目的网页再扫描");
-      updateStatus("error", "系统页面");
-      scanBtn.disabled = false;
+    if (isRestrictedUrl(tab.url)) {
+      failScan("error", "请切换到有题目的网页再扫描", "系统页面");
       return 0;
     }
 
     // 确保 content script 已注入
     const injected = await ensureContentScriptInjected(tab.id);
     if (!injected) {
-      addLog("error", "无法连接到页面，请刷新页面后重试");
-      updateStatus("error", "连接失败");
-      scanBtn.disabled = false;
+      failScan("error", "无法连接到页面，请刷新页面后重试", "连接失败");
       return 0;
     }
 
     return await new Promise((resolve) => {
       chrome.tabs.sendMessage(tab.id, { action: "scan", config }, (response) => {
-        scanBtn.disabled = false;
-
         if (chrome.runtime.lastError) {
-          addLog("error", "连接失败，请刷新页面后重试");
-          updateStatus("error", "连接失败");
+          failScan("error", "连接失败，请刷新页面后重试", "连接失败");
           resolve(0);
           return;
         }
@@ -862,35 +1119,33 @@ async function scanActiveTab() {
           if (hasScanned) addLog("info", "扫描完成，点「开始自动答题」开始答题");
           resolve(response.count);
         } else {
-          hasScanned = false;
-          startBtn.disabled = true;
-          addLog("warning", response?.message || "未发现题目");
-          updateStatus("ready", "未发现题目");
+          failScan("warning", response?.message || "未发现题目", "未发现题目");
           resolve(0);
         }
       });
     });
+  } catch (error) {
+    failScan("error", `扫描失败：${(error && error.message) || error}`, "扫描失败");
+    return 0;
   } finally {
-    // 扫描途中「答一题」跟着置灰；扫完、出错、没扫到都按现在的状态恢复
+    // 扫描途中「扫描」「答一题」跟着置灰；扫完、出错、没扫到都恢复成可点，
+    // 具体的亮灰（扫到没扫到）由上面的结果分支决定
+    scanBtn.disabled = false;
     syncAnswerOneButton();
   }
 }
 
 scanBtn.addEventListener("click", () => {
-  scanActiveTab();
+  scanActiveTab().catch((error) => {
+    addLog("error", `扫描失败：${(error && error.message) || error}`);
+  });
 });
 
 // 这个标签页能不能答题：系统页面上没有内容脚本；普通页面连不上内容脚本时先试着补注入。
 // 两种都不行就在面板上说明原因，返回 false
 async function ensureAnswerableTab(tab) {
   // 检查是否是系统页面
-  if (
-    !tab.url ||
-    tab.url.startsWith("chrome://") ||
-    tab.url.startsWith("chrome-extension://") ||
-    tab.url.startsWith("edge://") ||
-    tab.url.startsWith("about:")
-  ) {
+  if (isRestrictedUrl(tab.url)) {
     addLog("error", "请切换到有题目的网页");
     return false;
   }
@@ -944,7 +1199,8 @@ async function answerOneForTab(tab) {
 answerOneBtn.addEventListener("click", async () => {
   if (answerOneBtn.disabled) return;
 
-  const tab = await queryActiveTab();
+  // 一直用面板当前绑定的标签页：发送这一刻用户切走了也不会答到别的页面上
+  const tab = await getBoundTab();
   if (!tab) {
     addLog("error", "无法获取当前标签页");
     return;
@@ -956,7 +1212,7 @@ answerOneBtn.addEventListener("click", async () => {
 startBtn.addEventListener("click", async () => {
   if (!hasScanned && !isRunning) return;
 
-  const tab = await queryActiveTab();
+  const tab = await getBoundTab();
   if (!tab) {
     addLog("error", "无法获取当前标签页");
     return;
@@ -979,6 +1235,21 @@ startBtn.addEventListener("click", async () => {
     await startAnsweringForTab(tab);
   }
 });
+
+// 扫描中：三个动作按钮都置灰，状态写「扫描中...」。扫描结束由调用方按实际状态恢复
+function setScanningState(active) {
+  isScanning = active;
+  if (active) {
+    isRunning = false;
+    startBtn.disabled = true;
+    scanBtn.disabled = true;
+    startBtnText.textContent = "开始自动答题";
+    startBtn.classList.remove("btn-warning");
+    startBtn.classList.add("btn-dark");
+    updateStatus("running", "扫描中...");
+  }
+  syncAnswerOneButton();
+}
 
 function setRunningState(active) {
   isRunning = active;
@@ -1003,7 +1274,7 @@ function setRunningState(active) {
 // 「答一题」能不能点：扫到过题，并且现在没有在跑的东西（扫描中、答题中时扫描按钮是灰的，跟着它）。
 // 按钮亮灰的地方都走这里：运行状态变化、面板重开、扫描收尾
 function syncAnswerOneButton() {
-  answerOneBtn.disabled = !hasScanned || scanBtn.disabled;
+  answerOneBtn.disabled = !hasScanned || scanBtn.disabled || isScanning;
 }
 
 // --- Helpers ---
@@ -1053,7 +1324,14 @@ chrome.runtime.onMessage.addListener((message, sender) => {
       questionCount.textContent = message.questionCount;
       answeredCount.textContent = message.answeredCount;
       hasScanned = message.questionCount > 0;
-      setRunningState(Boolean(message.isRunning));
+      if (message.isScanning) {
+        // 扫描进行中：「扫描」「开始」「答一题」都置灰
+        setScanningState(true);
+      } else {
+        // 扫描结束（或者普通状态变化）：按实际的运行态恢复
+        setScanningState(false);
+        setRunningState(Boolean(message.isRunning));
+      }
       break;
     case "complete":
       setRunningState(false);

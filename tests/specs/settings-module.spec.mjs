@@ -123,7 +123,8 @@ test("S1 共享设置模块：内容脚本里读到的当前模型和面板里�
 
 // ---------- S2：共享设置模块的快捷键函数 ----------
 // 会让它失败的生产代码改动：
-//   - modules/app-settings.js 里 eventToCombo 不要求带 Ctrl / Alt / Meta、修饰键的顺序不固定、主键是修饰键或 code 为空时不返回空串；
+//   - modules/app-settings.js 里 eventToCombo 的裸键规则不对（单个字母 / 数字 / F1–F12 要收，
+//     Enter / 空格 / 方向键这些不收）、修饰键的顺序不固定、主键是修饰键或 code 为空时不返回空串；
 //   - matchesHotkey 在 combo 是空串时还返回真；isIgnoredEvent 不看 repeat / isComposing；
 //   - isIgnoredTarget 认不出输入框 / textarea / contenteditable / select，或者把 checkbox 也当成输入框；
 //   - getHotkeys 在存储缺项或值不合法时不回默认值，或者把空串（关闭）也换成默认值；
@@ -204,6 +205,9 @@ async function readHotkeyModule(panel, what) {
             eventToCombo: {
               noModifiers: A.eventToCombo(ev("KeyS")),
               shiftOnly: A.eventToCombo(ev("KeyS", { shiftKey: true })),
+              bareSpace: A.eventToCombo(ev("Space")),
+              bareEnter: A.eventToCombo(ev("Enter")),
+              bareF5: A.eventToCombo(ev("F5")),
               modifierKey: A.eventToCombo(ev("ShiftLeft", { shiftKey: true })),
               modifierKeyWithCtrl: A.eventToCombo(ev("ControlRight", { ctrlKey: true })),
               emptyCode: A.eventToCombo(ev("", { altKey: true })),
@@ -261,7 +265,7 @@ async function roundTripHotkeys(panel, value) {
 // 存了也白存的值：都要回默认值（手工核对的期望见用例里的字面量）。三个键各轮着写一种不合法的写法
 const INVALID_STORED_HOTKEYS = [
   ["不是对象", "Alt+KeyS"],
-  ["没带 Ctrl / Alt / Meta", { scan: "Shift+KeyA", toggle: "KeyJ", single: "KeyQ" }],
+  ["裸的导航键", { scan: "Space", toggle: "Enter", single: "ArrowLeft" }],
   ["不是字符串", { scan: 123, toggle: null, single: true }],
   ["修饰键顺序不对", { scan: "Shift+Alt+KeyS", toggle: "Meta+Alt+KeyJ", single: "Shift+Alt+KeyQ" }],
   ["主键是空的或就是修饰键", { scan: "Alt+", toggle: "Ctrl+ShiftLeft", single: "AltRight" }],
@@ -295,8 +299,11 @@ test("S2 共享设置模块的快捷键函数：组合键的拼法、忽略规�
     equal(
       helpers.eventToCombo,
       {
-        noModifiers: "",
-        shiftOnly: "",
+        noModifiers: "KeyS",
+        shiftOnly: "Shift+KeyS",
+        bareSpace: "",
+        bareEnter: "",
+        bareF5: "F5",
         modifierKey: "",
         modifierKeyWithCtrl: "",
         emptyCode: "",
@@ -304,12 +311,12 @@ test("S2 共享设置模块的快捷键函数：组合键的拼法、忽略规�
         ctrlShiftK: "Ctrl+Shift+KeyK",
         allFour: "Ctrl+Alt+Shift+Meta+Digit1",
       },
-      "eventToCombo：没有 Ctrl / Alt / Meta、主键是修饰键、code 为空都返回空串；有修饰键时按 Ctrl、Alt、Shift、Meta 的固定顺序拼",
+      "eventToCombo：单个字母 / 数字 / F1–F12 能单独录，裸的 Enter / 空格 / 方向键不收；主键是修饰键、code 为空返回空串；有修饰键时按 Ctrl、Alt、Shift、Meta 的固定顺序拼",
     );
     equal(
       helpers.matchesHotkey,
-      { same: true, otherKey: false, extraShift: false, noModifiers: false, emptyCombo: false },
-      "matchesHotkey：拼出来的组合完全一样才是真；空串永远是假",
+      { same: true, otherKey: false, extraShift: false, noModifiers: true, emptyCombo: false },
+      "matchesHotkey：拼出来的组合完全一样才是真（裸字母也是）；空串永远是假",
     );
     equal(
       helpers.isIgnoredEvent,
@@ -363,6 +370,12 @@ test("S2 共享设置模块的快捷键函数：组合键的拼法、忽略规�
       await roundTripHotkeys(panel, { scan: "Ctrl+KeyJ", toggle: 123, single: "Alt+KeyQ" }),
       { scan: "Ctrl+KeyJ", toggle: "Alt+KeyA", single: "Alt+KeyQ" },
       "只有一项不合法：只把那一项换成默认值",
+    );
+    // 放开限制以后：裸字母、只带 Shift、裸功能键都是合法值，原样读回来
+    equal(
+      await roundTripHotkeys(panel, { scan: "KeyJ", toggle: "Shift+KeyA", single: "F5" }),
+      { scan: "KeyJ", toggle: "Shift+KeyA", single: "F5" },
+      "裸字母、只带 Shift、裸功能键都是合法值",
     );
     for (const [label, value] of INVALID_STORED_HOTKEYS) {
       equal(

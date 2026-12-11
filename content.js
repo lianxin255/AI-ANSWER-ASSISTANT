@@ -146,13 +146,18 @@
         stopAnswering();
         sendResponse({ success: true });
         break;
-      case "getStatus":
-        sendResponse({
+      case "getStatus": {
+        // isScanning 只在扫描中带上：没在扫描时保持原来的回话形状，
+        // 既有用例按 { questionCount, answeredCount, isRunning } 整体比对
+        const status = {
           questionCount: questions.length,
           answeredCount,
           isRunning,
-        });
+        };
+        if (isScanning) status.isScanning = true;
+        sendResponse(status);
         break;
+      }
       case "answerOne":
         // 面板的「答一题」：立刻回话。配置由内容脚本自己读（用的是现在的模型），结果靠状态推送和日志告诉面板
         answerOne().catch((error) => {
@@ -254,6 +259,8 @@
   async function scanOnly() {
     // 从读配置起就算「正在扫描」，连按两下不会并排跑两次
     isScanning = true;
+    // 一开始就告诉面板：扫描期间它的三个动作按钮都要置灰
+    notifyStateChange();
     try {
       config = await AppSettings.getActiveConfig();
       const result = await runScan();
@@ -274,6 +281,7 @@
   // 扫描，扫到题就接着答题。开始 / 暂停键在还没扫过的页面上走这里
   async function scanAndAnswer() {
     isScanning = true;
+    notifyStateChange();
     try {
       config = await AppSettings.getActiveConfig();
       const result = await runScan();
@@ -281,6 +289,8 @@
         showPageToast("未发现题目");
         return;
       }
+      // 扫描已经结束，接着开始答题：先退出「扫描中」，startAnswering 的守卫才不会把这一轮挡掉
+      isScanning = false;
       startAnswering();
     } catch (error) {
       console.warn("[AI答题助手] 快捷键扫描失败:", error);
@@ -329,6 +339,17 @@
         if (!runActive(runId)) return;
       }
 
+      // 等上一轮的时候页面可能已经换题（选完自动跳题的站点）：等完再判一次，题换了就重新扫描，
+      // 免得拿着上一题的列表空转，把眼前没答的新题说成「本页的题都答完了」
+      if (scannedQuestionsStale()) {
+        const scanned = await scanCurrentPage(runId);
+        if (!runActive(runId)) return;
+        if (!scanned.success || scanned.count === 0) {
+          reportAnswerOne("warning", "未发现题目");
+          return;
+        }
+      }
+
       let result = null;
       const run = answerLoop(runId, {
         maxAnswers: 1,
@@ -337,14 +358,19 @@
         },
       });
       activeRunPromise = run;
-      await run;
+      const summary = await run;
 
       // 被暂停、被新一轮顶替：这一轮不再报结果
       if (!runActive(runId)) return;
       if (result && result.answered) {
         reportAnswerOne("success", `已答第 ${result.index + 1} 题`);
+      } else if (result && result.answerNotOnPage) {
+        reportAnswerOne("warning", `第 ${result.index + 1} 题的答案没有填到页面上，可以再按一次重试`);
       } else if (result) {
         reportAnswerOne("warning", `第 ${result.index + 1} 题没拿到答案，可以再按一次重试`);
+      } else if (summary && summary.handled === 0 && summary.skipped > 0) {
+        // 这一轮一道题都没处理（有题处理过 onResult 就不会是 null），全是因为「仅题库」里没有：照实说，不提重试
+        reportAnswerOne("info", "剩下的题都不在题库里");
       } else {
         // 等上一轮的时候，剩下的题已经被它答完了
         reportAnswerOne("info", "本页的题都答完了");
@@ -400,6 +426,7 @@
       return { success: false, count: 0, message: "正在扫描中，请稍候" };
     }
     isScanning = true;
+    notifyStateChange();
     try {
       return await runScan();
     } finally {
@@ -1026,7 +1053,8 @@ ${payload}`;
 
   // Start answering questions：面板的「开始」、快捷键、扫完接着答都走这里
   async function startAnswering() {
-    if (isRunning) return;
+    // 面板没挡住时（比如消息赶在状态推送前面）也不在半截的扫描状态上起一轮
+    if (isRunning || isScanning) return;
 
     if (questions.length === 0) {
       sendLog("warning", "请先扫描题目");
@@ -1557,6 +1585,11 @@ ${payload}`;
   function answersOnPage() {
     let allOnPage = true;
     questions.forEach((question) => {
+      // 答完就没核对过的（答案压根没填到页面上）：本来就没算已答，别再按「已答的题回退」扣一次数
+      if (question.answerNotOnPage) {
+        if (!answerIsOnPage(question)) allOnPage = false;
+        return;
+      }
       if (!question.answered || answerIsOnPage(question)) return;
       allOnPage = false;
       question.answered = false;
@@ -1575,9 +1608,12 @@ ${payload}`;
         .find(Boolean);
       return Boolean(target) && String(target.value).trim() !== "";
     }
-    return answerLetters(question).every((letter) => {
+    const letters = answerLetters(question);
+    // 答案对不上任何一个选项（比如模型回了一句话）：不可能是「填到了页面上」
+    if (letters.length === 0) return false;
+    return letters.every((letter) => {
       const option = question.options.find((item) => String(item.label).toUpperCase() === letter);
-      return !option || optionIsSelected(option);
+      return Boolean(option) && optionIsSelected(option);
     });
   }
 
@@ -1644,17 +1680,24 @@ ${payload}`;
     const maxAnswers = options.maxAnswers ?? Infinity;
     const onResult = options.onResult ?? null;
     let handled = 0; // 这一轮已经处理了几道
+    let skipped = 0; // 这一轮因为「仅题库」没匹配而跳过的题数
 
-    // 本页这一轮的作答情况重新记：进这一页时的题面指纹、答题前看得见的题的元素
+    // 本页这一轮的作答情况重新记：进这一页时的题面指纹、答题前看得见的题的元素。
+    // 指纹先留着上一轮的：这一轮一道题都没处理时不能覆盖它（答一题在选完自动跳题的页面上
+    // 会等上一轮退完，上一轮可能已经翻到下一题；覆盖了会把眼前的新题误判成「刚答完的那一页」）。
+    // 真正开始处理第一道题时，再把指纹落定成进这一页时的题面，optionIsSelected 核对时要用
+    const previousFingerprint = pageRun ? pageRun.fingerprint : null;
+    const startFingerprint = pageFingerprint();
+    let fingerprintSettled = false;
     pageRun = {
       hadError: false,
       unanswered: 0,
       filled: 0,
-      fingerprint: pageFingerprint(),
+      fingerprint: previousFingerprint,
       visibleAtStart: scannedElements().filter(isVisible),
     };
     // 这一页的题面记进本流程答过的页面里（S4：翻回这道题就停）
-    if (autoFlow && pageRun.fingerprint) autoFlow.seen.add(pageRun.fingerprint);
+    if (autoFlow && startFingerprint) autoFlow.seen.add(startFingerprint);
 
     await refreshPageMarksEnabled();
     answerStrategy = await loadAnswerStrategy();
@@ -1690,6 +1733,25 @@ ${payload}`;
       if (question.answered) {
         continue;
       }
+
+      // 「仅题库」先看本地题库有没有这一道。整页自动答题（名额无限）保持原来的行为：
+      // 没匹配也照旧算处理过、打日志跳过；「答一题」这一轮名额有限，没匹配的不占名额，跳过去答下一道
+      const onlyLocal = answerStrategy === ANSWER_STRATEGY.LOCAL_ONLY;
+      let localMatch = null;
+      if (onlyLocal && window.questionBankMatcher && window.questionBankMatcher.isLoaded()) {
+        localMatch = window.questionBankMatcher.match(question);
+      }
+      if (onlyLocal && !localMatch && Number.isFinite(maxAnswers)) {
+        skipped += 1;
+        sendLog("warning", `第 ${i + 1} 题本地未匹配，按策略跳过`);
+        continue;
+      }
+
+      // 真正开始处理第一道题：把这一页的题面指纹落定（optionIsSelected 核对时要用）
+      if (!fingerprintSettled) {
+        pageRun.fingerprint = startFingerprint;
+        fingerprintSettled = true;
+      }
       handled += 1;
 
       // 找到第一个有效的选项元素用于滚动定位和高亮
@@ -1724,14 +1786,11 @@ ${payload}`;
           candidate = window.questionBankMatcher.suggest(question);
         }
 
-        if (answerStrategy === ANSWER_STRATEGY.LOCAL_ONLY) {
-          if (window.questionBankMatcher && window.questionBankMatcher.isLoaded()) {
-            const match = window.questionBankMatcher.match(question);
-            if (match) {
-              answer = convertBankAnswer(match.question, question);
-              isLocalMatch = true;
-              sendLog("success", `第 ${i + 1} 题本地匹配成功（级别${match.level}，相似度${(match.score * 100).toFixed(0)}%）`);
-            }
+        if (onlyLocal) {
+          if (localMatch) {
+            answer = convertBankAnswer(localMatch.question, question);
+            isLocalMatch = true;
+            sendLog("success", `第 ${i + 1} 题本地匹配成功（级别${localMatch.level}，相似度${(localMatch.score * 100).toFixed(0)}%）`);
           }
           if (!answer) {
             sendLog("warning", `第 ${i + 1} 题本地未匹配，按策略跳过`);
@@ -1760,24 +1819,36 @@ ${payload}`;
         if (answer && answer.answer) {
           question.answer = answer.answer;
           question.explanation = answer.explanation;
+          // 答案格式不标准（如「B. 巴黎」）先归一成选项字母；对不上任何选项的乱答案保持原样
+          normalizeAnswerForQuestion(question, i);
+          // 上一次没填上的痕迹先清掉，这一次以页面核对为准
+          question.answerNotOnPage = false;
           await applyAnswerDirectly(question);
-          question.answered = true;
-          answeredCount++;
-          pageRun.filled += 1;
-          // 暂停的时候自动流程已经清空：路上的答案回来照样填到页面上（和以前一样），只是没有流程可计数
-          if (autoFlow) autoFlow.answered += 1;
-          // 更新统计
-          updateStats();
 
-          // 发送统计
-          chrome.runtime.sendMessage({
-            action: "trackStats",
-            event: "question_answered",
-          });
-          sendLog(
-            "success",
-            `第 ${i + 1} 题已完成${isLocalMatch ? '(本地)' : '(AI)'}，答案: ${JSON.stringify(question.answer)}`
-          );
+          // 答案真的落到页面上了才算答上：选项没点上、输入框没填上都照实记成没答上
+          if (answerIsOnPage(question)) {
+            question.answered = true;
+            answeredCount++;
+            pageRun.filled += 1;
+            // 暂停的时候自动流程已经清空：路上的答案回来照样填到页面上（和以前一样），只是没有流程可计数
+            if (autoFlow) autoFlow.answered += 1;
+            // 更新统计
+            updateStats();
+
+            // 发送统计
+            chrome.runtime.sendMessage({
+              action: "trackStats",
+              event: "question_answered",
+            });
+            sendLog(
+              "success",
+              `第 ${i + 1} 题已完成${isLocalMatch ? '(本地)' : '(AI)'}，答案: ${JSON.stringify(question.answer)}`
+            );
+          } else {
+            // 不标已答、不加已答数、不加 pageRun.filled：翻页前的 answersOnPage 会因此停在这一页
+            question.answerNotOnPage = true;
+            sendLog("warning", `第 ${i + 1} 题的答案没有填到页面上`);
+          }
         } else {
           sendLog("warning", `第 ${i + 1} 题未能获取答案`);
         }
@@ -1789,14 +1860,19 @@ ${payload}`;
 
       // 撤掉高亮；答上了才打绿框
       finishQuestion(question, questionContainer);
-      // 这一道处理完了：告诉调用方结果
-      if (onResult) onResult({ index: i, answered: Boolean(question.answered) });
+      // 这一道处理完了：告诉调用方结果（answerNotOnPage：拿到了答案但没填到页面上）
+      if (onResult)
+        onResult({
+          index: i,
+          answered: Boolean(question.answered),
+          answerNotOnPage: Boolean(question.answerNotOnPage),
+        });
 
       // Wait before next question（只处理一道的那一轮到此为止，不用再等）
       if (handled < maxAnswers) await sleep(500);
     }
 
-    // 本页没答上的题数：跳过的、没拿到答案的、出错的都算
+    // 本页没答上的题数：跳过的、没拿到答案的、出错的、答案没填到页面上的都算
     pageRun.unanswered = questions.filter((question) => !question.answered).length;
 
     // 批量更新题库匹配统计
@@ -1810,6 +1886,9 @@ ${payload}`;
         }
       } catch (_e) { /* 统计更新失败不影响主流程 */ }
     }
+
+    // 调用方（答一题）靠这两个数区分「题都答完了」和「剩下的题都不在题库里」
+    return { handled, skipped };
   }
 
   // 找到题目中第一个有效的元素用于定位
@@ -1942,6 +2021,71 @@ ${payload}`;
     rememberInlineStyles(element);
     element.style.outline = "2px solid #22c55e";
     element.style.outlineOffset = "2px";
+  }
+
+  // 答案格式归一：AI 有时回「B. 巴黎」「B、巴黎」「b．巴黎」，而不是光秃秃的选项字母。
+  // 先用整个答案精确对一遍选项，对得上就绝不归一；对不上时只取开头的字母，而且这个字母必须是本题的选项 label。
+  // 单选 / 判断按整串；多选的数组逐项处理，整串按「A. 文字，C. 文字」这种写法里出现的字母取。返回是否归一过
+  function normalizeAnswerForQuestion(question, index) {
+    const labels = new Set((question.options || []).map((option) => String(option.label).toUpperCase()));
+    if (labels.size === 0 || question.answer == null) return false;
+
+    const exact = (item) => labels.has(String(item).trim().toUpperCase());
+    // 「B. 巴黎」「B、巴黎」「b．巴黎」：字母后面紧跟标点，才当成「字母 + 选项文字」
+    const leadingLetter = (text) => {
+      const match = String(text).trim().match(/^([A-Za-z])\s*[.．、,:：)）]/);
+      if (!match) return null;
+      const letter = match[1].toUpperCase();
+      return labels.has(letter) ? letter : null;
+    };
+
+    let changed = false;
+    if (question.type === "multiple") {
+      if (Array.isArray(question.answer)) {
+        const normalized = question.answer.map((item) => {
+          if (exact(item)) return item;
+          const letter = leadingLetter(item);
+          if (!letter) return item;
+          changed = true;
+          return letter;
+        });
+        if (changed) question.answer = normalized;
+      } else {
+        const text = String(question.answer).trim();
+        // 光秃秃的字母串（"AC"）：applyMultipleAnswerDirectly 会按字母拆，精确对得上就不动
+        const letters = text
+          .toUpperCase()
+          .split("")
+          .filter((letter) => /^[A-Z]$/.test(letter));
+        if (!(letters.length > 0 && letters.every((letter) => labels.has(letter)))) {
+          const found = [];
+          const pattern = /(?:^|[\s，,、;；])([A-Za-z])\s*[.．、,:：)）]/g;
+          let match;
+          while ((match = pattern.exec(text))) found.push(match[1].toUpperCase());
+          if (found.length > 0 && found.every((letter) => labels.has(letter))) {
+            question.answer = found;
+            changed = true;
+          }
+        }
+      }
+    } else {
+      const text = String(question.answer).trim();
+      if (!exact(text)) {
+        const letter = leadingLetter(text);
+        if (letter) {
+          question.answer = letter;
+          changed = true;
+        }
+      }
+    }
+
+    if (changed) {
+      sendLog(
+        "info",
+        `第 ${index + 1} 题的答案不是标准选项字母，已按开头的字母填写（现在填 ${JSON.stringify(question.answer)}）`
+      );
+    }
+    return changed;
   }
 
   // 直接应用答案（使用AI返回的选择器）
@@ -2183,15 +2327,21 @@ ${payload}`;
   // 脚本启动时调用。先只读存储（不唤醒后台）：一条 autoNext: 开头的键都没有，或者都过期了，就不去问标签页 id；
   // 存储里有没过期的记录才问，是给这个标签页的才接手
   async function initAutoNext() {
+    // 页面刚初始化（尤其是整页跳转过来）时，不管接没接上续答记录，都至少告诉面板一次现在没在答题，
+    // 面板才不会停在旧的「答题中」
     let keys;
     try {
       keys = await chrome.storage.local.getKeys();
     } catch (error) {
       console.warn("[AI答题助手] 读不到存储，不做续答:", error);
+      notifyStateChange();
       return;
     }
     const sessionKeys = keys.filter((key) => key.startsWith(AUTO_SESSION_PREFIX));
-    if (sessionKeys.length === 0) return;
+    if (sessionKeys.length === 0) {
+      notifyStateChange();
+      return;
+    }
 
     const stored = await chrome.storage.local.get(sessionKeys);
     const live = sessionKeys.some((key) => {
@@ -2203,10 +2353,17 @@ ${payload}`;
         Date.now() < record.expiresAt
       );
     });
-    if (!live) return;
+    if (!live) {
+      notifyStateChange();
+      return;
+    }
 
     myTabId = await requestTabId();
-    if (myTabId !== null) await resumeAutoSession();
+    if (myTabId !== null) {
+      await resumeAutoSession();
+    } else {
+      notifyStateChange();
+    }
   }
 
   // 这个标签页上有没接上的续答记录就接手，接着自动答这一页。
@@ -2214,7 +2371,11 @@ ${payload}`;
   // 没进答题流程就退出来的那些收场（没扫到题、被打断）在 finally 里把「运行中」复位
   async function resumeAutoSession() {
     const record = await readAutoSession();
-    if (!record) return;
+    if (!record) {
+      // 记录在这期间过期了、或者不是给这个标签页的：告诉面板现在没在答题
+      notifyStateChange();
+      return;
+    }
 
     // 接手前先把记录删掉：这份记录只会被接一次
     await clearAutoSession();
@@ -2992,6 +3153,7 @@ ${payload}`;
     sendToBackground({
       type: "stateChange",
       isRunning,
+      isScanning,
       questionCount: questions.length,
       answeredCount,
     });
@@ -3025,6 +3187,8 @@ ${payload}`;
   // 续答：上一页答完点了「下一题」整页跳到这里的，接着自动答这一页
   initAutoNext().catch((error) => {
     console.warn("[AI答题助手] 续答接手失败:", error);
+    // 接手过程出了意外：至少让面板知道这次没有进入答题
+    notifyStateChange();
   });
 
   // 初始化模板系统。这次初始化的请求留给扫描：整页跳转刚过来那一下模板可能还没加载完，扫描前先等它就绪

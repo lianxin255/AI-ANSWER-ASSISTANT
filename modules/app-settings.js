@@ -87,11 +87,16 @@
     return { baseUrl: model.baseUrl, apiKey: model.apiKey, model: model.model };
   }
 
-  // 键盘事件 → "Alt+KeyS"。只看 event.code：Mac 上按住 ⌥ 时 event.key 会变成特殊字符。
-  // 没有 Ctrl / Alt / Meta（只按 Shift 不算）、主键是修饰键自己、或者 code 不合法 → ""
+  // 不带任何修饰键时，主键只收这些：字母、主键盘数字、F1–F12。
+  // Enter、Tab、空格、方向键这些单独按是页面导航 / 表单操作，Escape 还要用来取消录制，都不收；
+  // 按了任一修饰键（只按 Shift 也算）就不设限
+  const BARE_MAIN_CODE = /^(?:Key[A-Za-z]|Digit[0-9]|F(?:[1-9]|1[0-2]))$/;
+
+  // 键盘事件 → "Alt+KeyS" 或 "KeyJ"。只看 event.code：Mac 上按住 ⌥ 时 event.key 会变成特殊字符。
+  // 主键是修饰键自己、code 为空 / Unidentified / 不是字母数字、或者上面那条裸键规则挡下 → ""
   function eventToCombo(event) {
-    if (!event || (!event.ctrlKey && !event.altKey && !event.metaKey)) return "";
     if (
+      !event ||
       typeof event.code !== "string" ||
       !/^[A-Za-z0-9]+$/.test(event.code) ||
       event.code === "Unidentified" ||
@@ -99,6 +104,8 @@
     ) {
       return "";
     }
+    const hasModifier = event.ctrlKey || event.altKey || event.shiftKey || event.metaKey;
+    if (!hasModifier && !BARE_MAIN_CODE.test(event.code)) return "";
     const parts = [];
     if (event.ctrlKey) parts.push("Ctrl");
     if (event.altKey) parts.push("Alt");
@@ -132,7 +139,7 @@
 
   // 存储里的值合不合法：空串（关闭），或者正好是 eventToCombo 能拼出来的样子。
   // 把它拆回「修饰键 + 主键」再拼一遍，拼不出一模一样的就不算——
-  // 「必须带 Ctrl / Alt / Meta」「固定顺序」「主键不是修饰键」就只在 eventToCombo 里定义一次
+  // 「固定顺序」「主键不是修饰键」「裸键只收字母 / 数字 / F1–F12」只在 eventToCombo 里定义一次
   function isCombo(value) {
     if (value === "") return true;
     if (typeof value !== "string") return false;
@@ -147,21 +154,6 @@
         metaKey: parts.includes("Meta"),
       }) === value
     );
-  }
-
-  // 浏览器自己的 Alt 组合：后退 / 前进 / 主页
-  const BROWSER_ALT_COMBOS = ["Alt+ArrowLeft", "Alt+ArrowRight", "Alt+Home"];
-
-  // 录制这一步收不收某个组合键：不收就返回理由，合格返回空串。
-  // 只管录制——已经存好的组合照常生效，读的时候（getHotkeys、内容脚本）不限制
-  function recorderRejection(combo) {
-    if (!combo.split("+").includes("Alt")) {
-      return "请用带 Alt（Mac 上是 ⌥）的组合，Ctrl / ⌘ 开头的多半是浏览器或网站自己要用的键";
-    }
-    if (BROWSER_ALT_COMBOS.includes(combo)) {
-      return "这是浏览器的后退 / 前进 / 主页快捷键，换一个";
-    }
-    return "";
   }
 
   const MAC_SYMBOLS = { Ctrl: "⌃", Alt: "⌥", Shift: "⇧", Meta: "⌘" };
@@ -204,7 +196,6 @@
     isIgnoredEvent,
     isIgnoredTarget,
     comboToDisplay,
-    recorderRejection,
     onChange,
   });
 })();

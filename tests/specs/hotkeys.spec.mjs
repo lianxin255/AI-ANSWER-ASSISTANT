@@ -3,7 +3,8 @@
 // 会让它失败的生产代码改动：
 //   - popup.html 不加那一行小字、不加「快捷键」小节，或者 popup.js 不把三行画出来（找不到元素、文字是空的）；
 //   - popup.js 录到组合键后不写 chrome.storage.sync 的 hotkeys，或者界面不从存储读（按钮和那一行小字不变、重开面板不恢复）；
-//   - 录制时不拦 Esc、不拦没带 Ctrl / Alt / Meta 的键、不拦和另一行重复的组合（存储被改掉）；
+//   - 录制时不拦 Esc、不拦裸的 Enter / 空格 / 方向键、不拦和另一行重复的组合（存储被改掉）；
+//     反过来，单个字母键（KeyJ）现在应该能录、能写进存储；
 //   - modules/app-settings.js 的 eventToCombo 不按固定顺序拼修饰键（先按 Shift 再按 Ctrl 会存成 Shift+Ctrl+KeyK），
 //     或者 comboToDisplay 显示得不对；
 //   - 「清除」没把那一项写成空串；录制时把空格 / 回车当成录制输入（焦点在录制按钮上按空格就点不了按钮）。
@@ -37,7 +38,7 @@ const TOGGLE_HINT = '[data-hotkey="toggle"] .hotkey-hint';
 const SINGLE_RECORD = '[data-hotkey="single"] .hotkey-record';
 
 const RECORDING_TEXT = "请按下组合键…";
-const HINT_NEEDS_MODIFIER = "请按住 Ctrl、Alt 或 ⌘ / Win 再按其它的键";
+const HINT_BARE_KEY = "这个键不能单独录：请换字母、数字、F1–F12，或加上 Ctrl / Alt / Shift / ⌘ 一起按";
 const HINT_DUPLICATE = "和「扫描题目」重复了，请换一个组合键";
 
 // 面板上那一行小字：三个键各跟着自己的叫法
@@ -380,7 +381,7 @@ function sitePageHtml() {
   );
 }
 
-test("K6 设置里录制快捷键：录到的组合写进存储并立刻显示，重开面板能恢复；Esc、不带 Ctrl / Alt / Meta 的键、和另一行重复的组合都不收；清除后显示未设置", async () => {
+test("K6 设置里录制快捷键：录到的组合写进存储并立刻显示，重开面板能恢复；Esc 取消录制，裸的导航键不收并在行内说明，单个字母键能录；和另一行重复的组合不收；清除后显示未设置", async () => {
   const server = await startStaticServer();
   const ai = await startMockAi();
   const ext = await launchExtension();
@@ -433,13 +434,29 @@ test("K6 设置里录制快捷键：录到的组合写进存储并立刻显示�
     await waitText(reopened, SCAN_RECORD, RECORDED_KEYS.scan);
     equal(await readStoredHotkeys(reopened), STORED_RECORDED, "按 Esc 取消录制：存储不变");
 
-    // 没带 Ctrl / Alt / Meta 的键不收：停在录制状态，行内有提示，存储不变
+    // 裸的导航键（Enter / 空格 / 方向键）不收：停在录制状态，行内说明。
+    // 先把焦点从录制按钮上移开，否则空格 / 回车会被 isButtonActivation 当成点击
     await reopened.click(SCAN_RECORD);
-    await reopened.keyboard.press("KeyB");
-    await waitText(reopened, SCAN_HINT, HINT_NEEDS_MODIFIER);
-    equal(await reopened.locator(SCAN_RECORD).textContent(), RECORDING_TEXT, "只按一个字母：还停在录制状态");
-    equal(await readStoredHotkeys(reopened), STORED_RECORDED, "只按一个字母：存储不变");
-    await reopened.keyboard.press("Escape");
+    await waitText(reopened, SCAN_RECORD, RECORDING_TEXT);
+    await reopened.evaluate(() => document.activeElement?.blur());
+    for (const key of ["Enter", "Space", "ArrowLeft"]) {
+      await reopened.keyboard.press(key);
+      await waitText(reopened, SCAN_HINT, HINT_BARE_KEY);
+      equal(await reopened.locator(SCAN_RECORD).textContent(), RECORDING_TEXT, `裸的 ${key}：还停在录制状态`);
+      equal(await readStoredHotkeys(reopened), STORED_RECORDED, `裸的 ${key}：存储不变`);
+    }
+
+    // 单个字母键现在能录：写进存储、立刻显示成 J
+    await reopened.keyboard.press("KeyJ");
+    await waitStoredHotkeys(reopened, { scan: "KeyJ", toggle: "Alt+Shift+KeyJ", single: "Alt+KeyQ" }, "单个字母键 KeyJ 写进了存储");
+    await waitText(reopened, SCAN_RECORD, "J");
+    equal(await reopened.locator(SCAN_HINT).textContent(), "", "录下单个字母键以后行内的提示清掉了");
+
+    // 录回原来的组合，后面的查重 / 清除沿用原来的存储
+    await reopened.click(SCAN_RECORD);
+    await waitText(reopened, SCAN_RECORD, RECORDING_TEXT);
+    await reopened.keyboard.press("Shift+Alt+KeyK");
+    await waitStoredHotkeys(reopened, STORED_RECORDED, "录回 Alt+Shift+KeyK");
     await waitText(reopened, SCAN_RECORD, RECORDED_KEYS.scan);
 
     // 和另一行相同的组合不收
@@ -1044,41 +1061,125 @@ test("K10 答题中暂停后马上再开始：4 题全部答完、每题只答�
   }
 });
 
-// K11 录制只收带 Alt 的组合（审查项 R11）：浏览器自己的快捷键录进来以后，在所有网页里按它都会被扩展吞掉。
+// K11 录制不限制修饰键：Ctrl / ⌘ / Alt 开头的组合、方向键当主键的组合都能录，存进去以后在所有网页里按它都归扩展。
 // 会让它失败的生产代码改动：
-//   - popup.js 的录制监听去掉 AppSettings.recorderRejection 这道检查：不带 Alt 的组合被收下、写进存储；
-//   - modules/app-settings.js 的 recorderRejection 漏了 Alt+ArrowLeft 这一类，或者把带 Alt 的组合也拒了。
-// 只拦录制这一步：已经存好的组合（比如导入配置带进来的 Ctrl+KeyJ）照常生效，那部分由 S2 盯着。
-const HINT_NEEDS_ALT = "请用带 Alt（Mac 上是 ⌥）的组合，Ctrl / ⌘ 开头的多半是浏览器或网站自己要用的键";
-const HINT_BROWSER = "这是浏览器的后退 / 前进 / 主页快捷键，换一个";
-
-test("K11 录制只收带 Alt 的组合：Ctrl+KeyP、Meta+KeyS、Alt+ArrowLeft 都不收并在行内说明理由，存储不变；Alt+Shift+KeyK 照收", async () => {
+//   - popup.js 的录制监听重新加上 AppSettings.recorderRejection 这类检查：Ctrl+KeyP / Meta+KeyS / Alt+ArrowLeft 被拒、存储不变；
+//   - modules/app-settings.js 的 eventToCombo 带修饰键时还挡 ArrowLeft 这类主键（只该挡裸键）；
+//   - popup.html 的设置里还写着「只收带 Alt 的组合」。
+test("K11 录制不限制修饰键：Ctrl+KeyP、Meta+KeyS、Alt+ArrowLeft 都能录、存进存储并原样显示；设置里不再写「只收带 Alt」", async () => {
   const ext = await launchExtension();
   try {
     const panel = await openPanel(ext.context, ext.extensionId);
     await panel.click("#openSettingsBtn");
     await waitText(panel, SCAN_RECORD, DEFAULT_KEYS.scan);
 
-    await panel.click(SCAN_RECORD);
-    await waitText(panel, SCAN_RECORD, RECORDING_TEXT);
-    for (const [key, hint] of [
-      ["Control+KeyP", HINT_NEEDS_ALT],
-      ["Meta+KeyS", HINT_NEEDS_ALT],
-      ["Alt+ArrowLeft", HINT_BROWSER],
-    ]) {
+    const cases = [
+      ["Control+KeyP", "Ctrl+KeyP", IS_MAC ? "⌃P" : "Ctrl+P"],
+      ["Meta+KeyS", "Meta+KeyS", IS_MAC ? "⌘S" : "Meta+S"],
+      ["Alt+ArrowLeft", "Alt+ArrowLeft", IS_MAC ? "⌥ArrowLeft" : "Alt+ArrowLeft"],
+    ];
+    let stored = { scan: "Alt+KeyS", toggle: "Alt+KeyA", single: "Alt+KeyQ" };
+    for (const [key, combo, label] of cases) {
+      await panel.click(SCAN_RECORD);
+      await waitText(panel, SCAN_RECORD, RECORDING_TEXT);
       await panel.keyboard.press(key);
-      await waitText(panel, SCAN_HINT, hint);
-      equal(await panel.locator(SCAN_RECORD).textContent(), RECORDING_TEXT, `按 ${key}：还停在录制状态`);
-      equal(await readStoredHotkeys(panel), undefined, `按 ${key}：存储没变（没存过）`);
+      stored = { ...stored, scan: combo };
+      await waitStoredHotkeys(panel, stored, `${key} 写进了存储`);
+      await waitText(panel, SCAN_RECORD, label);
+      equal(await panel.locator(SCAN_HINT).textContent(), "", `录下 ${key}：行内没有提示`);
     }
 
-    // 换一个带 Alt 的组合：照收，行内提示清掉
-    await panel.keyboard.press("Shift+Alt+KeyK");
-    await waitStoredHotkeys(panel, { scan: "Alt+Shift+KeyK", toggle: "Alt+KeyA", single: "Alt+KeyQ" }, "带 Alt 的组合写进了存储（另外两行还是默认值）");
-    await waitText(panel, SCAN_RECORD, IS_MAC ? "⌥⇧K" : "Alt+Shift+K");
-    equal(await panel.locator(SCAN_HINT).textContent(), "", "收下以后行内的提示清掉了");
-    ok((await panel.locator("#settingsModal").textContent()).includes("只收带 Alt 的组合"), "设置弹窗里写明只收带 Alt 的组合");
+    const modalText = await panel.locator("#settingsModal").textContent();
+    ok(modalText.includes("单个按键或组合键都可以"), "设置弹窗里写明单个按键或组合键都可以");
+    ok(!modalText.includes("只收带 Alt 的组合"), "设置弹窗里不再写只收带 Alt 的组合");
   } finally {
     await ext.close();
+  }
+});
+
+// K14 设置里显示同键提示（审查项 Minor ②）：老用户存储里可能留下重复的键，不能只在录制时拦。
+// 会让它失败的生产代码改动：
+//   - popup.js 的 renderHotkeys 只画录制时留下的拒绝提示，不比较三行现在的键（重开设置弹窗看不到同键说明）；
+//   - 同键提示没按优先级说清楚按下去先执行哪个。
+test("K14 设置里两行用了同一个键：重开设置弹窗后，两行的小字都说明和谁同键、按了先执行哪个", async () => {
+  const ext = await launchExtension();
+  try {
+    const panel = await openPanel(ext.context, ext.extensionId);
+    await panel.click("#openSettingsBtn");
+    await waitText(panel, SCAN_RECORD, DEFAULT_KEYS.scan);
+    equal(await panel.locator(SCAN_HINT).textContent(), "", "默认键各不相同：扫描那一行没有同键提示");
+
+    // 模拟以前别的路径写进去的重复值：扫描和开始 / 暂停都是 Alt+Shift+KeyK
+    await panel.evaluate((hotkeys) => chrome.storage.sync.set({ hotkeys }), {
+      scan: "Alt+Shift+KeyK",
+      toggle: "Alt+Shift+KeyK",
+      single: "Alt+KeyQ",
+    });
+    await panel.click("#closeSettingsBtn");
+    await panel.close();
+
+    const reopened = await openPanel(ext.context, ext.extensionId);
+    await reopened.click("#openSettingsBtn");
+    await waitText(reopened, SCAN_RECORD, RECORDED_KEYS.scan);
+    await waitText(reopened, TOGGLE_RECORD, RECORDED_KEYS.scan);
+    equal(await reopened.locator(SCAN_HINT).textContent(), "和「开始 / 暂停」是同一个键，按了先扫描", "扫描那一行的同键提示");
+    equal(await reopened.locator(TOGGLE_HINT).textContent(), "和「扫描题目」是同一个键，按了先扫描", "开始 / 暂停那一行的同键提示");
+    equal(await reopened.locator('[data-hotkey="single"] .hotkey-hint').textContent(), "", "没重复的那一行没有提示");
+  } finally {
+    await ext.close();
+  }
+});
+
+// K15 三行设成同一个键（审查项 Minor ⑧）：优先级是扫描 > 开始 / 暂停 > 答一题。
+// 网页里按键执行扫描（不答题）；面板上答题中按同一个键 = 暂停（扫描按钮灰着时让给开始 / 暂停）。
+// 会让它失败的生产代码改动：
+//   - content.js 的 onHotkey 不按优先级判断（同键时先去答题 / 答一题）；
+//   - popup.js 的 onPanelHotkey 匹配到扫描键就无条件 return：答题中按同一个键什么都不做，暂停不了。
+test("K15 三行设成同一个键：网页里按键执行扫描（扫描 > 开始 / 暂停 > 答一题）；面板上答题中按同一个键是暂停", async () => {
+  const server = await startStaticServer();
+  const ai = await startMockAi();
+  const ext = await launchExtension();
+  try {
+    const panel = await openPanel(ext.context, ext.extensionId);
+    await addCustomModel(panel, { name: MODEL_NAME, baseUrl: ai.url, apiKey: API_KEY, model: MODEL_ID });
+
+    // 先写存储再打开测试页：内容脚本一启动就读到三行同键
+    const shared = "Alt+Shift+KeyK";
+    const sharedLabel = IS_MAC ? "⌥⇧K" : "Alt+Shift+K";
+    await panel.evaluate((hotkeys) => chrome.storage.sync.set({ hotkeys }), { scan: shared, toggle: shared, single: shared });
+    await waitPanelLine(panel, sharedLabel, sharedLabel, sharedLabel);
+    ai.setAnalyze(ANALYZE_RESULT);
+    ai.setAnswers([{ ...ANSWERS[0], delayMs: 3000 }, ...ANSWERS.slice(1)]);
+
+    const page = await openFixturePage(ext.context, `${server.url}/multi.html`);
+    const tabId = await waitContentScript(ext);
+
+    // 网页里：按一下只扫描（扫描优先），不发任何答题请求
+    await waitNoPageToast(page);
+    await page.keyboard.press(shared);
+    const toast = await waitScanToast(page, "三行同键：网页里按一下先扫描");
+    equal(toast.text, "发现 4 道题", "网页里按同一个键：扫描提示");
+    equal(kinds(ai.requests), ["analyze"], "网页里按同一个键：执行扫描，不发答题请求");
+    equal(await readContentStatus(ext, tabId), { questionCount: 4, answeredCount: 0, isRunning: false }, "网页里按同一个键：只识别，一道没答、不在答题中");
+    equal(await readPageState(page), STATE_NOTHING_ANSWERED, "网页里按同一个键：页面上的题目一道都没动");
+
+    // 面板里：开始答题后按同一个键 = 暂停（扫描按钮灰着，让给开始 / 暂停）
+    await waitPanel(panel, { questionCount: "4", answeredCount: "0", startButtonText: "开始自动答题" }, "面板同步到扫描完成");
+    await panel.click("#startBtn");
+    await waitFor(async () => (await readContentStatus(ext, tabId)).isRunning, { label: "内容脚本进入答题中" });
+    equal((await readPanel(panel)).startButtonText, "暂停答题", "面板开始答题");
+
+    await panel.bringToFront();
+    await panel.keyboard.press(shared);
+    await waitFor(async () => (await readPanel(panel)).startButtonText === "开始自动答题", {
+      timeout: 5000,
+      label: "面板上答题中按同一个键之后回到「开始自动答题」（暂停）",
+    });
+    await waitFor(async () => !(await readContentStatus(ext, tabId)).isRunning, { label: "内容脚本已暂停" });
+    equal(kinds(ai.requests).filter((kind) => kind === "analyze").length, 1, "面板上按同一个键没有重新扫描");
+  } finally {
+    await ext.close();
+    await ai.close();
+    await server.close();
   }
 });
